@@ -285,6 +285,9 @@ The HTTP server listens on `127.0.0.1:2121`. All routes set
 | `GET` | `/balance` | ✅ Implemented | Returns JSON with Go-compatible session-state schema: {"status": <int>, "session_active": <bool>, "usage": <int>, "allotment": <int>, "remaining": <int>} (with optional metric/start_time/error fields omitted via Go's omitempty semantics). |
 | `POST` | `/ln-invoice` | ✅ Implemented | Creates a real mint quote via CDK `request_mint_quote()`. Returns quote ID, BOLT11 invoice, and mint URL. Falls back to stub on CDK error. |
 | `GET` | `/ln-invoice?quote=<id>` | ✅ Implemented | Checks real quote state via CDK `check_mint_quote()`. Returns `paid`/`unpaid` based on mint response. |
+| `GET` | `/wan-health` | Implemented | Returns the upstream Wi-Fi health snapshot (`/etc/tollgate/wan-health.json`, or `TOLLGATE_WAN_HEALTH_PATH`) as JSON: `{"data": {...}, "message": "wan health", "success": true, "timestamp": "<RFC 3339>", "toast": {...} or null}`. The upstream SSID is never included. A missing file answers 200 with `"no wan-health data yet"`; an unreadable or malformed file answers 500. Not gated on the wallet. |
+| `POST` | `/session/ticket` | Partial | The caller's own session ticket (Go `HandleSessionTicket`): the client is resolved from the socket, 404 `no-session` when it has no live session, 400 `device-unresolved` when it cannot be identified. This port has no ticket signer or attachment store yet, so a client with a session gets 500 `ticket-unavailable` instead of a ticket. |
+| `POST` | `/session/rebind` | Partial | Moves a session to the caller's current address after a MAC rotation (Go `HandleSessionRebind`). The request is validated (400 `invalid-request` without a ticket, 400 `device-unresolved` for an unidentifiable client), but since this port never issues a ticket, every ticket is refused with 403 `ticket-invalid`. |
 
 ### Nostr event shapes
 

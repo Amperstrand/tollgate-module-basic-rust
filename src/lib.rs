@@ -30,4 +30,5 @@ pub mod tracing_setup;
 pub mod upstream_detector;
 pub mod valve;
 pub mod wallet;
+pub mod wan_health;
 pub mod wireless;
