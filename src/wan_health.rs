@@ -108,15 +108,12 @@ pub enum LoadError {
 
 impl LoadError {
     /// Go's `os.IsNotExist`: the collector has not written a snapshot yet,
-    /// which the route reports as an empty status rather than an error.
+    /// which the route reports as an empty status rather than an error. Go
+    /// answers true for a missing file alone; a path under a file ("not a
+    /// directory") is a read error there, and so it is here.
     pub fn is_not_exist(&self) -> bool {
         match self {
-            LoadError::Read(_, e) => {
-                matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                )
-            }
+            LoadError::Read(_, e) => e.kind() == io::ErrorKind::NotFound,
             LoadError::Parse(_, _) => false,
         }
     }
@@ -371,13 +368,18 @@ mod tests {
     }
 
     #[test]
-    fn load_a_path_under_a_file_is_not_exist_too() {
+    fn load_a_path_under_a_file_is_a_read_error_as_in_go() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_fixture(dir.path(), "{}");
-        // ENOTDIR: Go's os.IsNotExist covers it, so an unplaceable path is
-        // "no data yet" rather than a 500.
+        // ENOTDIR. Go's os.IsNotExist is false for it (checked with Go 1.22:
+        // "not a directory"), so an unplaceable path is a read error, and
+        // the route answers 500, not "no data yet".
         let err = load(&path.join("child.json")).unwrap_err();
-        assert!(err.is_not_exist(), "expected IsNotExist, got {err}");
+        assert!(!err.is_not_exist(), "expected a read error, got {err}");
+        assert!(
+            err.to_string().starts_with("open "),
+            "read errors name the open, got {err}"
+        );
     }
 
     #[test]
