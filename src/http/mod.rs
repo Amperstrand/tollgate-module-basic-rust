@@ -59,7 +59,167 @@ pub fn create_router(state: AppState) -> Router {
             axum::routing::post(routes::ln_invoice::handle_create_ln_invoice)
                 .get(routes::ln_invoice::handle_get_ln_invoice),
         )
+        // Go answers a wrong method with a JSON body on /wan-health, so the
+        // handler reads the method itself instead of relying on the router.
+        .route(
+            "/wan-health",
+            axum::routing::any(routes::wan_health::handle_wan_health),
+        )
+        .route(
+            "/session/ticket",
+            axum::routing::post(routes::session::handle_session_ticket),
+        )
+        .route(
+            "/session/rebind",
+            axum::routing::post(routes::session::handle_session_rebind),
+        )
         .layer(cors)
         .layer(DefaultBodyLimit::max(1_000_000))
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Request, StatusCode};
+    use axum::response::Response;
+    use std::net::SocketAddr;
+    use tower::ServiceExt;
+
+    fn test_state() -> AppState {
+        let quotes_dir = tempfile::tempdir().unwrap();
+        AppState {
+            config: Arc::new(crate::config::Config::default()),
+            identity: Arc::new(
+                crate::identity::MerchantIdentity::from_privkey_hex(&"01".repeat(32)).unwrap(),
+            ),
+            wallet: Arc::new(tokio::sync::RwLock::new(None)),
+            sessions: Arc::new(tokio::sync::Mutex::new(
+                crate::session::SessionManager::new(),
+            )),
+            portal: Arc::new(crate::portal::NdsPortal::new()),
+            verifier: Arc::new(crate::wallet::verify::TokenVerifier::new(vec![])),
+            rate_limiter: Arc::new(crate::rate_limiter::RateLimiter::new(1000)),
+            ln_quotes: Arc::new(crate::lightning_quotes::QuoteStore::load(quotes_dir.path())),
+        }
+    }
+
+    /// RFC 5737 documentation address: never leased and never in the ARP
+    /// table, so the real resolver refuses it on any host.
+    const NO_SUCH_CLIENT: &str = "192.0.2.1:4321";
+
+    const DEVICE_UNRESOLVED: &[u8] = br#"{"status":0,"error":"We could not identify your device on the network. Reconnect to the TollGate Wi-Fi and try again.","code":"device-unresolved"}"#;
+
+    async fn call(app: &Router, method: &str, uri: &str, peer: &str, body: &str) -> Response {
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()))
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap()
+    }
+
+    async fn body_of(response: Response) -> axum::body::Bytes {
+        axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn wan_health_is_served_ungated_and_cross_origin_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var(
+            "TOLLGATE_WAN_HEALTH_PATH",
+            dir.path().join("wan-health.json"),
+        );
+        let app = create_router(test_state());
+
+        let request = Request::builder()
+            .method("GET")
+            .uri("/wan-health")
+            .header("origin", "http://192.168.12.1:2050")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        assert_eq!(response.headers()["access-control-allow-origin"], "*");
+        let body = body_of(response).await;
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["success"], true);
+        assert_eq!(body["message"], "no wan-health data yet");
+        std::env::remove_var("TOLLGATE_WAN_HEALTH_PATH");
+    }
+
+    #[tokio::test]
+    async fn wan_health_answers_a_wrong_method_through_the_router() {
+        let app = create_router(test_state());
+
+        let response = call(&app, "POST", "/wan-health", "127.0.0.1:4000", "").await;
+
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        let body = body_of(response).await;
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["success"], false);
+        assert_eq!(body["error"], "method not allowed");
+    }
+
+    #[tokio::test]
+    async fn session_routes_are_registered_and_post_only() {
+        let app = create_router(test_state());
+
+        for (method, uri) in [
+            ("GET", "/session/ticket"),
+            ("PUT", "/session/ticket"),
+            ("GET", "/session/rebind"),
+            ("DELETE", "/session/rebind"),
+        ] {
+            let response = call(&app, method, uri, "127.0.0.1:4000", "").await;
+            assert_eq!(
+                response.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {uri}"
+            );
+            assert!(
+                body_of(response).await.is_empty(),
+                "Go's 405 carries no body"
+            );
+        }
+
+        let response = call(&app, "POST", "/session/renew", "127.0.0.1:4000", "").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn session_routes_refuse_an_unidentifiable_client_whatever_it_claims() {
+        let app = create_router(test_state());
+
+        let response = call(
+            &app,
+            "POST",
+            "/session/ticket?mac=02:11:22:33:44:55",
+            NO_SUCH_CLIENT,
+            "",
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_of(response).await, DEVICE_UNRESOLVED);
+
+        let response = call(
+            &app,
+            "POST",
+            "/session/rebind",
+            NO_SUCH_CLIENT,
+            r#"{"ticket":"v1.cGF5bG9hZA.c2ln"}"#,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_of(response).await, DEVICE_UNRESOLVED);
+    }
 }
