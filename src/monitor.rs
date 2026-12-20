@@ -89,15 +89,51 @@ async fn run_tick(
 ) {
     let now = now_secs();
 
-    // A move that no rebind is making and that is not finished: what a
-    // process that died mid-move leaves behind. A rebind holds the ticket
-    // lock from before it moves a record until the move is finished, and so
-    // does this, so the two never work on one move. Without that, the
+    // Everything here about a move happens under the ticket lock. A rebind
+    // holds it from before it moves a record until the move is finished, so
+    // under it a move that says it is unfinished is one no rebind is making:
+    // what a process that died mid-move leaves behind. Without that, the
     // monitor could finish a live rebind's gates and then watch that rebind
     // fail and put the session back, leaving an open gate with no session.
     let mut finished: Vec<String> = Vec::new();
     {
         let _rebinds = tickets.lock().await;
+
+        // A move whose session ran out before it was finished. Nothing is
+        // delivered for a session that is over: a gate is closed at each end
+        // of the move, and then the record goes. These are left alone by
+        // cleanup_expired, so they are never dropped ahead of their gates.
+        let ended: Vec<(String, String)> = {
+            let mgr = sessions.lock().await;
+            mgr.sessions
+                .iter()
+                .filter(|(_, session)| session.expiry <= now && session.rebind_from.is_some())
+                .map(|(mac, session)| {
+                    (mac.clone(), session.rebind_from.clone().unwrap_or_default())
+                })
+                .collect()
+        };
+        for (mac, from) in &ended {
+            if let Err(e) = portal.revoke_access(mac).await {
+                tracing::error!(
+                    mac = %mac,
+                    error = %e,
+                    "a rebind's session ran out before the move was finished, and its new address could NOT be confirmed closed"
+                );
+            }
+            if from != mac {
+                if let Err(e) = portal.revoke_access(from).await {
+                    tracing::error!(
+                        mac = %mac,
+                        previous = %from,
+                        error = %e,
+                        "a rebind's session ran out before the move was finished, and its previous address could NOT be confirmed closed"
+                    );
+                }
+            }
+            sessions.lock().await.retire_ended_move(mac);
+        }
+
         let unfinished: Vec<(String, String, String)> = {
             let mgr = sessions.lock().await;
             mgr.sessions
@@ -114,13 +150,19 @@ async fn run_tick(
         };
         for (mac, from, metric) in &unfinished {
             // The baseline first: what the new address's counters read
-            // before it was delivered is not the customer's. Until it is
-            // read the move is not finished, whatever else is done.
-            if metric == "bytes" {
-                match portal.poll_usage(mac).await {
-                    Ok((reading, _)) => {
-                        sessions.lock().await.set_attachment_baseline(mac, reading);
-                    }
+            // before it was delivered is not the customer's. One already on
+            // the record is kept: it was saved before the address was
+            // opened, so a later reading would count the customer's own
+            // traffic since as if it came before the attachment. A new one
+            // is saved before anything is opened, for the same reason.
+            let established = sessions
+                .lock()
+                .await
+                .get_session(mac)
+                .is_some_and(|session| session.attachment_baseline.is_some());
+            if metric == "bytes" && !established {
+                let reading = match portal.poll_usage(mac).await {
+                    Ok((reading, _)) => reading,
                     Err(e) => {
                         tracing::warn!(
                             mac = %mac,
@@ -129,8 +171,33 @@ async fn run_tick(
                         );
                         continue;
                     }
+                };
+                let saved = {
+                    let mut mgr = sessions.lock().await;
+                    mgr.set_attachment_baseline(mac, reading);
+                    mgr.save_now(config_dir)
+                };
+                if let Err(e) = saved {
+                    tracing::warn!(
+                        mac = %mac,
+                        error = %e,
+                        "finishing an interrupted rebind: could not save the new address's metering baseline, retrying next tick"
+                    );
+                    continue;
                 }
             }
+
+            // The session may have run out while the gate was being asked.
+            // Nothing is opened for a session that is over.
+            let live = sessions
+                .lock()
+                .await
+                .get_session(mac)
+                .is_some_and(|session| session.expiry > now_secs());
+            if !live {
+                continue;
+            }
+
             if let Err(e) = portal.grant_access(mac).await {
                 tracing::warn!(
                     mac = %mac,
@@ -177,7 +244,7 @@ async fn run_tick(
                 allotment: s.allotment,
                 granted_at: s.granted_at,
                 carried: s.carried,
-                attachment_baseline: s.attachment_baseline,
+                attachment_baseline: s.attachment_baseline.unwrap_or(0),
             })
             .collect()
     };
@@ -525,7 +592,7 @@ mod tests {
             mgr.create_session("aa:bb:cc:dd:ee:04", 560, "bytes", 3600);
             let moved = mgr.sessions.get_mut("aa:bb:cc:dd:ee:04").unwrap();
             moved.carried = 500;
-            moved.attachment_baseline = 100;
+            moved.attachment_baseline = Some(100);
         }
         let portal: Arc<dyn CaptivePortal> = mock.clone();
 
@@ -634,7 +701,8 @@ mod tests {
             "and the record stops saying the move is unfinished"
         );
         assert_eq!(
-            session.attachment_baseline, 9_000,
+            session.attachment_baseline,
+            Some(9_000),
             "metered from where the new address's counters stood"
         );
         assert_eq!(
@@ -648,7 +716,8 @@ mod tests {
             "written at once, not left to a later flush"
         );
         assert_eq!(
-            saved.attachment_baseline, 9_000,
+            saved.attachment_baseline,
+            Some(9_000),
             "together with the baseline"
         );
     }
@@ -750,5 +819,82 @@ mod tests {
             [format!("grant {MOVED_TO}"), format!("revoke {MOVED_FROM}")]
         );
         assert_eq!(note_of(&sessions).await, None);
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_move_whose_session_has_run_out_closes_a_gate_at_each_end_and_goes() {
+        let (_dir, sessions) = unfinished_move();
+        sessions
+            .lock()
+            .await
+            .sessions
+            .get_mut(MOVED_TO)
+            .unwrap()
+            .expiry = 1;
+        let mock = Arc::new(MockPortal::new());
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        tick(&sessions, &portal).await;
+
+        assert_eq!(
+            mock.calls(),
+            [format!("revoke {MOVED_TO}"), format!("revoke {MOVED_FROM}")],
+            "nothing is opened for a session that is over, and both ends of the move are closed"
+        );
+        assert!(
+            sessions.lock().await.get_session(MOVED_TO).is_none(),
+            "and the record goes"
+        );
+    }
+
+    #[tokio::test]
+    async fn finishing_a_move_keeps_the_baseline_the_record_already_has() {
+        let (dir, sessions) = unfinished_move();
+        // The gate was opened, and the process died before the move was
+        // marked finished. The baseline the address was opened on is on the
+        // record: it was saved before anything was opened.
+        {
+            let mut mgr = sessions.lock().await;
+            mgr.set_attachment_baseline(MOVED_TO, 9_000);
+            mgr.save_now(dir.path()).unwrap();
+        }
+        // The customer has used the new address since.
+        let mock = Arc::new(MockPortal::new());
+        mock.set_usage(MOVED_TO, 9_500);
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        tick(&sessions, &portal).await;
+        assert_eq!(note_of(&sessions).await, None, "the move is finished");
+        tick(&sessions, &portal).await;
+
+        let session = sessions.lock().await.get_session(MOVED_TO).unwrap().clone();
+        assert_eq!(
+            session.attachment_baseline,
+            Some(9_000),
+            "the baseline is not read again"
+        );
+        assert_eq!(
+            session.used, 900,
+            "so what the customer used since the address was opened is charged: 400 carried, 500 since"
+        );
+    }
+
+    #[tokio::test]
+    async fn finishing_a_move_opens_nothing_until_a_new_baseline_is_saved() {
+        let (_dir, sessions) = unfinished_move();
+        let mock = Arc::new(MockPortal::new());
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+        let tickets = Mutex::new(TicketState::new());
+        // Not a directory: nothing can be saved there.
+        let nowhere = tempfile::NamedTempFile::new().unwrap();
+
+        run_tick(&sessions, &portal, &tickets, nowhere.path()).await;
+
+        assert!(
+            mock.calls().is_empty(),
+            "nothing is opened for a baseline that is not on disk: {:?}",
+            mock.calls()
+        );
+        assert_eq!(note_of(&sessions).await.as_deref(), Some(MOVED_FROM));
     }
 }

@@ -345,7 +345,7 @@ fn cleanup_expired_records_history_for_session_state() {
             applied_grants: std::collections::HashSet::new(),
             last_grant_id: None,
             carried: 0,
-            attachment_baseline: 0,
+            attachment_baseline: None,
             ticket_handle: None,
             ticket_expires_at: 0,
             rebind_from: None,
@@ -577,7 +577,7 @@ fn an_old_file_without_the_new_fields_loads_unchanged() {
             session.ticket_handle.clone(),
             session.ticket_expires_at
         ),
-        (0, 0, None, 0)
+        (0, None, None, 0)
     );
 
     let mut mgr = SessionManager::new();
@@ -618,7 +618,7 @@ fn update_usage_adds_what_was_carried_and_subtracts_the_baseline() {
     {
         let session = mgr.sessions.get_mut("aa:bb:cc:00:00:13").unwrap();
         session.carried = 500;
-        session.attachment_baseline = 100;
+        session.attachment_baseline = Some(100);
     }
 
     mgr.update_usage("aa:bb:cc:00:00:13", 100);
@@ -676,7 +676,7 @@ fn a_rebind_carries_the_meter_and_keeps_the_start_time_and_the_handle() {
     assert_eq!(moved.used, 400, "the meter is carried");
     assert_eq!(moved.carried, 400);
     assert_eq!(
-        moved.attachment_baseline, 0,
+        moved.attachment_baseline, None,
         "the new attachment starts from its own baseline"
     );
     assert_eq!(moved.allotment, before.allotment);
@@ -705,7 +705,7 @@ fn the_meter_carried_is_the_higher_of_the_record_and_the_live_reading() {
         {
             let session = mgr.sessions.get_mut(OLD).unwrap();
             session.carried = carried;
-            session.attachment_baseline = baseline;
+            session.attachment_baseline = Some(baseline);
         }
         mgr.update_usage(OLD, recorded);
         moved_of(
@@ -1112,5 +1112,124 @@ fn a_move_is_recorded_as_gate_work_not_yet_done() {
     assert!(
         !unmoved.contains("rebind_from"),
         "a session that never moved says nothing of it: {unmoved}"
+    );
+}
+
+#[test]
+fn a_session_that_has_run_out_cannot_be_moved() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    mgr.sessions.get_mut(OLD).unwrap().expiry = now() - 1;
+
+    // The ticket is good as ever: it was issued while the session was live.
+    // The session is not, and a gate opened for it would be open with no
+    // session behind it.
+    assert_eq!(
+        mgr.rebind_move(OLD, NEW, "hndl", None).unwrap_err(),
+        RebindRefusal::Expired
+    );
+    assert_eq!(
+        mgr.rebind_move(OLD, OLD, "hndl", None).unwrap_err(),
+        RebindRefusal::Expired,
+        "the address makes no difference"
+    );
+    assert!(mgr.get_session(NEW).is_none());
+    assert!(mgr.get_session(OLD).is_some(), "and nothing was touched");
+}
+
+#[test]
+fn an_unfinished_move_is_not_dropped_as_expired_ahead_of_its_gates() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    moved_of(
+        mgr.rebind_move(OLD, NEW, "hndl", None)
+            .expect("the record moves"),
+    );
+
+    // Live, it is not retired whatever it is asked.
+    mgr.retire_ended_move(NEW);
+    assert!(mgr.get_session(NEW).is_some());
+
+    mgr.sessions.get_mut(NEW).unwrap().expiry = now() - 1;
+    assert_eq!(
+        mgr.cleanup_expired(),
+        0,
+        "the record carries the address the move came from, and the monitor closes a gate at each end before it drops the record"
+    );
+    assert!(mgr.get_session(NEW).is_some());
+    mgr.retire_ended_move(OLD);
+    assert!(mgr.get_session(NEW).is_some(), "asked for another address");
+
+    mgr.retire_ended_move(NEW);
+    assert!(
+        mgr.get_session(NEW).is_none(),
+        "retired once its gates are seen to"
+    );
+
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    moved_of(
+        mgr.rebind_move(OLD, NEW, "hndl", None)
+            .expect("the record moves"),
+    );
+    mgr.rebind_gates_attempted(NEW);
+    mgr.sessions.get_mut(NEW).unwrap().expiry = now() - 1;
+    assert_eq!(
+        mgr.cleanup_expired(),
+        1,
+        "a finished move is dropped as any session that has run out is"
+    );
+}
+
+#[test]
+fn a_moved_session_is_asked_whether_it_can_still_be_delivered() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    moved_of(
+        mgr.rebind_move(OLD, NEW, "hndl", None)
+            .expect("the record moves"),
+    );
+    assert_eq!(
+        mgr.rebind_deliverable(NEW, "hndl"),
+        RebindDelivery::Stands,
+        "while it stands there under its ticket and has not run out"
+    );
+    assert_eq!(
+        mgr.rebind_deliverable(NEW, "another-ticket"),
+        RebindDelivery::Replaced,
+        "asked with a ticket that is not the record's"
+    );
+
+    mgr.sessions.get_mut(NEW).unwrap().expiry = now() - 1;
+    assert_eq!(
+        mgr.rebind_deliverable(NEW, "hndl"),
+        RebindDelivery::Ended,
+        "it has run out"
+    );
+
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    moved_of(
+        mgr.rebind_move(OLD, NEW, "hndl", None)
+            .expect("the record moves"),
+    );
+    mgr.create_session(NEW, 7_000, "bytes", 3600);
+    assert_eq!(
+        mgr.rebind_deliverable(NEW, "hndl"),
+        RebindDelivery::Replaced,
+        "a purchase of its own took the record's place"
+    );
+
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    moved_of(
+        mgr.rebind_move(OLD, NEW, "hndl", None)
+            .expect("the record moves"),
+    );
+    mgr.revoke_session(NEW);
+    assert_eq!(
+        mgr.rebind_deliverable(NEW, "hndl"),
+        RebindDelivery::Ended,
+        "nothing stands there"
     );
 }

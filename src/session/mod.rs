@@ -26,6 +26,14 @@ fn epoch_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Now, in whole seconds: what a session's expiry is written in.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 /// A single customer session keyed by MAC address.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CustomerSession {
@@ -64,9 +72,13 @@ pub struct CustomerSession {
     pub carried: u64,
     /// The gate counter reading the current attachment started from (Go
     /// `SetDataBaseline`): the attachment's own usage is a later reading
-    /// minus this.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub attachment_baseline: u64,
+    /// minus this. None until a reading established it, which only a rebind
+    /// does: a session that never moved is metered from the counter itself.
+    /// Saved before the new address's gate is opened, so that recovery can
+    /// tell a baseline it established from one it has yet to read, and never
+    /// reads again over traffic the customer has used since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_baseline: Option<u64>,
     /// The handle of the session ticket issued for this session, and the
     /// horizon of the latest one: what lets a retirement path tell a record
     /// a customer may still come back for. Memory-only like Go's unexported
@@ -210,6 +222,26 @@ pub enum RebindRefusal {
     /// under the same MAC is a different session, and an old ticket must not
     /// move it.
     Unknown,
+    /// The session the ticket names has run out since the ticket was
+    /// issued. There is nothing left to deliver, and the ticket with it.
+    Expired,
+}
+
+/// Whether the session a rebind moved to an address may still be delivered
+/// there. Asked once the move is made and immediately before the new
+/// address's gate is opened, with the session lock released in between: a
+/// gate opened for a session that has ended would be open with nothing to
+/// close it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RebindDelivery {
+    /// The record stands there under the rebind's ticket, and has not run
+    /// out.
+    Stands,
+    /// Another session has taken the record's place there. It is a purchase
+    /// of its own, and its own path opens its gate.
+    Replaced,
+    /// The session has ended: it ran out, or was revoked, since the move.
+    Ended,
 }
 
 impl SessionManager {
@@ -255,7 +287,7 @@ impl SessionManager {
             applied_grants: prior_grants,
             last_grant_id: None,
             carried: 0,
-            attachment_baseline: 0,
+            attachment_baseline: None,
             ticket_handle: None,
             ticket_expires_at: 0,
             rebind_from: None,
@@ -440,7 +472,7 @@ impl SessionManager {
             applied_grants: ids.iter().map(|s| s.to_string()).collect(),
             last_grant_id: None,
             carried: 0,
-            attachment_baseline: 0,
+            attachment_baseline: None,
             ticket_handle: None,
             ticket_expires_at: 0,
             rebind_from: None,
@@ -614,6 +646,10 @@ impl SessionManager {
     }
 
     /// Remove all expired sessions. Returns the number removed.
+    ///
+    /// A session whose move is not finished is left: its record carries the
+    /// address the move came from, and the monitor closes a gate at each end
+    /// before it drops the record ([`Self::retire_ended_move`]).
     pub fn cleanup_expired(&mut self) -> usize {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -622,7 +658,7 @@ impl SessionManager {
         let expired_macs: Vec<String> = self
             .sessions
             .iter()
-            .filter(|(_, s)| s.expiry <= now)
+            .filter(|(_, s)| s.expiry <= now && s.rebind_from.is_none())
             .map(|(mac, _)| mac.clone())
             .collect();
         let count = expired_macs.len();
@@ -643,7 +679,7 @@ impl SessionManager {
     /// if the session doesn't exist.
     pub fn update_usage(&mut self, mac: &str, reading: u64) {
         if let Some(s) = self.sessions.get_mut(mac) {
-            s.used = s.carried + reading.saturating_sub(s.attachment_baseline);
+            s.used = s.carried + reading.saturating_sub(s.attachment_baseline.unwrap_or(0));
         }
     }
 
@@ -672,6 +708,14 @@ impl SessionManager {
         if session.ticket_handle.as_deref() != Some(handle) {
             return Err(RebindRefusal::Unknown);
         }
+        // A ticket is issued for a session that is live, and says nothing
+        // about the moment it is used. A session that has run out since has
+        // nothing left to deliver, and a gate opened for it would be open
+        // with no session behind it: the monitor drops the record without a
+        // gate to close.
+        if session.expiry <= now_secs() {
+            return Err(RebindRefusal::Expired);
+        }
         if previous == new_mac {
             return Ok(RebindMove::AlreadyHere(Box::new(session)));
         }
@@ -682,10 +726,10 @@ impl SessionManager {
         if moved.metric == "bytes" {
             let recorded = session.used.saturating_sub(session.carried);
             let live = live_reading
-                .map(|reading| reading.saturating_sub(session.attachment_baseline))
+                .map(|reading| reading.saturating_sub(session.attachment_baseline.unwrap_or(0)))
                 .unwrap_or(0);
             moved.carried = session.carried + recorded.max(live);
-            moved.attachment_baseline = 0;
+            moved.attachment_baseline = None;
             moved.used = moved.carried;
         }
 
@@ -772,8 +816,39 @@ impl SessionManager {
     /// doesn't exist.
     pub fn set_attachment_baseline(&mut self, mac: &str, reading: u64) {
         if let Some(s) = self.sessions.get_mut(mac) {
-            s.attachment_baseline = reading;
+            s.attachment_baseline = Some(reading);
             s.used = s.carried;
+        }
+    }
+
+    /// Whether the session a rebind moved to `mac` may still be delivered
+    /// there under the ticket `handle` ([`RebindDelivery`]).
+    pub fn rebind_deliverable(&self, mac: &str, handle: &str) -> RebindDelivery {
+        match self.sessions.get(mac) {
+            Some(session) if session.ticket_handle.as_deref() == Some(handle) => {
+                if session.expiry > now_secs() {
+                    RebindDelivery::Stands
+                } else {
+                    RebindDelivery::Ended
+                }
+            }
+            Some(_) => RebindDelivery::Replaced,
+            None => RebindDelivery::Ended,
+        }
+    }
+
+    /// Drop the record of a move that ended before it was finished: its
+    /// session ran out. The monitor does this, and only once it has closed
+    /// the move's gates at both ends. An expired record whose move is
+    /// unfinished is not dropped by [`Self::cleanup_expired`], so it is never
+    /// dropped ahead of that.
+    pub fn retire_ended_move(&mut self, mac: &str) {
+        let ended = self
+            .sessions
+            .get(mac)
+            .is_some_and(|s| s.rebind_from.is_some() && s.expiry <= now_secs());
+        if ended {
+            self.sessions.remove(mac);
         }
     }
 

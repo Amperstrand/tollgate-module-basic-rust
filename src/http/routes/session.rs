@@ -20,7 +20,9 @@
 use crate::http::AppState;
 use crate::portal::CaptivePortal;
 use crate::session::ticket::{new_handle, TicketState};
-use crate::session::{CustomerSession, RebindMove, RebindRefusal, SessionManager};
+use crate::session::{
+    CustomerSession, MovedSession, RebindDelivery, RebindMove, RebindRefusal, SessionManager,
+};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -263,11 +265,11 @@ async fn rebind_session(
                 }
                 moved
             }
-            Err(RebindRefusal::Unknown) => {
+            Err(RebindRefusal::Unknown | RebindRefusal::Expired) => {
                 tracing::warn!(
                     mac,
                     previous,
-                    "Session rebind refused: the ticket names no session here"
+                    "Session rebind refused: the ticket names no session here that can still be delivered"
                 );
                 return refuse(
                     StatusCode::FORBIDDEN,
@@ -284,15 +286,38 @@ async fn rebind_session(
     let attachment_before = tickets.move_attachment(&verified.handle, mac);
 
     // The new attachment is metered against its own baseline: what its
-    // counters read before it was delivered is not the customer's. A move
-    // is finished only with its baseline established, so when the gate
-    // cannot report the counters the move is left unfinished here, and the
-    // monitor establishes it on its next tick.
+    // counters read before it was delivered is not the customer's. The
+    // baseline is saved before anything is opened, with the move still
+    // marked unfinished, so that a recovery never reads it again over traffic
+    // the customer has since used. When the gate cannot report the counters
+    // the move is left unfinished here, and the monitor reads and saves the
+    // baseline, then finishes the move, on its next tick.
     let mut baseline_set = moved.moved.metric != "bytes";
     if !baseline_set {
         match portal.poll_usage(mac).await {
             Ok((reading, _)) => {
-                sessions.lock().await.set_attachment_baseline(mac, reading);
+                let saved = {
+                    let mut sessions = sessions.lock().await;
+                    sessions.set_attachment_baseline(mac, reading);
+                    sessions.save_now(config_dir)
+                };
+                if let Err(error) = saved {
+                    tracing::error!(
+                        mac,
+                        previous,
+                        error = %error,
+                        "Session rebind failed: the new attachment's metering baseline could not be saved"
+                    );
+                    undo_move(sessions, config_dir, moved).await;
+                    if let Some(attachment) = attachment_before {
+                        tickets.restore_attachment(attachment);
+                    }
+                    return refuse(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "rebind-failed",
+                        "could not rebind the session",
+                    );
+                }
                 baseline_set = true;
             }
             Err(error) => tracing::warn!(
@@ -300,6 +325,48 @@ async fn rebind_session(
                 error = %error,
                 "session rebind: could not read the new attachment's counters; its metering baseline is left for the monitor to establish"
             ),
+        }
+    }
+
+    // The gate is opened with the session lock released, and nothing looks
+    // at the session again until the monitor's next tick, which drops a
+    // record that has run out without a gate to close. So the session is
+    // looked at here, immediately before anything is opened for it.
+    let deliverable = {
+        let sessions = sessions.lock().await;
+        sessions.rebind_deliverable(mac, &verified.handle)
+    };
+    match deliverable {
+        RebindDelivery::Stands => {}
+        RebindDelivery::Replaced => {
+            // A purchase has taken the record's place at the new address
+            // meanwhile. It opens its own gate; the session is put back
+            // where it stood.
+            tracing::info!(
+                mac,
+                previous,
+                "Session rebind: a purchase took the new address meanwhile, and the session is put back"
+            );
+            undo_move(sessions, config_dir, moved).await;
+            if let Some(attachment) = attachment_before {
+                tickets.restore_attachment(attachment);
+            }
+            return refuse(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "rebind-failed",
+                "could not rebind the session",
+            );
+        }
+        RebindDelivery::Ended => {
+            // The session ran out, or was revoked, since the move. The gate
+            // at the address it came from is this session's, and is closed.
+            tracing::info!(
+                mac,
+                previous,
+                "Session rebind refused: the session has ended since the move"
+            );
+            let open_at = (previous != mac).then_some(previous);
+            return refuse_ended(sessions, portal, mac, open_at).await;
         }
     }
 
@@ -316,16 +383,7 @@ async fn rebind_session(
             error = %error,
             "Session rebind failed: could not authorize the new attachment"
         );
-        let mut sessions = sessions.lock().await;
-        sessions.rebind_roll_back(moved);
-        if let Err(error) = sessions.save_now(config_dir) {
-            tracing::error!(
-                mac,
-                previous,
-                error = %error,
-                "session rebind: could not save the record after putting it back"
-            );
-        }
+        undo_move(sessions, config_dir, moved).await;
         if let Some(attachment) = attachment_before {
             tickets.restore_attachment(attachment);
         }
@@ -351,13 +409,28 @@ async fn rebind_session(
         }
     }
 
-    // The move is finished: its gate work has been attempted to its end,
-    // successes and reported failures alike, and its baseline stands. The
-    // record stops saying otherwise, and the monitor's next flush writes it
-    // with the baseline, in one file: the two are never saved apart, so the
-    // file never says "finished" about a move whose baseline it does not
-    // have. Until that flush a crash merely has the monitor redo an open and
-    // a close that were already done.
+    // The session may have run out while its new address was being opened.
+    // A gate opened for a session that is over is closed again here: nothing
+    // else would close it.
+    let ended = {
+        let sessions = sessions.lock().await;
+        sessions.rebind_deliverable(mac, &verified.handle) == RebindDelivery::Ended
+    };
+    if ended {
+        tracing::info!(
+            mac,
+            previous,
+            "Session rebind refused: the session ran out as its new address was being opened"
+        );
+        return refuse_ended(sessions, portal, mac, Some(mac)).await;
+    }
+
+    // The move is finished: its baseline stands, saved before anything was
+    // opened, and its gate work has been attempted to its end, successes and
+    // reported failures alike. The record stops saying otherwise, and the
+    // monitor's next flush writes that. Until then a crash merely has the
+    // monitor redo an open and a close that were already done, and keep the
+    // baseline the record already has.
     if baseline_set {
         let mut sessions = sessions.lock().await;
         sessions.rebind_gates_attempted(mac);
@@ -375,6 +448,49 @@ async fn rebind_session(
             usage,
         })
         .unwrap_or_default(),
+    )
+}
+
+/// Put everything back after a rebind moved the record and then could not go
+/// on: the customer keeps the access they already had, the ticket stays
+/// valid, and the rebind can simply be retried.
+async fn undo_move(sessions: &Mutex<SessionManager>, config_dir: &Path, moved: Box<MovedSession>) {
+    let mut sessions = sessions.lock().await;
+    sessions.rebind_roll_back(moved);
+    if let Err(error) = sessions.save_now(config_dir) {
+        tracing::error!(
+            error = %error,
+            "session rebind: could not save the record after putting it back"
+        );
+    }
+}
+
+/// The answer to a rebind whose session ended while the rebind was being
+/// made. Nothing is delivered for a session that is over: the gate it still
+/// has, at `open_at`, is closed, and the ticket died with the session. The
+/// record is left as any session that has run out is, for the monitor to
+/// drop.
+async fn refuse_ended(
+    sessions: &Mutex<SessionManager>,
+    portal: &dyn CaptivePortal,
+    mac: &str,
+    open_at: Option<&str>,
+) -> Response {
+    if let Some(open_at) = open_at {
+        if let Err(error) = portal.revoke_access(open_at).await {
+            tracing::error!(
+                mac,
+                address = open_at,
+                error = %error,
+                "session rebind: the session has ended, and the address it was open at could NOT be confirmed closed"
+            );
+        }
+    }
+    sessions.lock().await.rebind_gates_attempted(mac);
+    refuse(
+        StatusCode::FORBIDDEN,
+        "ticket-invalid",
+        "this session ticket is not valid; request a new one",
     )
 }
 
@@ -504,6 +620,10 @@ mod tests {
         /// Set by a test that needs the gate to take its time.
         gates_park: AtomicBool,
         resumed: tokio::sync::Notify,
+        /// What a test wants to happen while the gate is asked for the new
+        /// address's counters: after the move, before anything is opened for
+        /// it.
+        when_new_address_is_polled: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     }
 
     impl FakePortal {
@@ -518,15 +638,38 @@ mod tests {
                 calls: std::sync::Mutex::new(Vec::new()),
                 gates_park: AtomicBool::new(false),
                 resumed: tokio::sync::Notify::new(),
+                when_new_address_is_polled: std::sync::Mutex::new(None),
             }
+        }
+
+        fn while_asking_for_the_new_address(&self, event: impl Fn() + Send + Sync + 'static) {
+            *self.when_new_address_is_polled.lock().unwrap() = Some(Box::new(event));
         }
 
         fn note(&self, call: &str) {
             self.calls.lock().unwrap().push(call.to_string());
         }
 
+        /// What the gate was asked, in order, without the notes that it stood
+        /// still.
         fn calls(&self) -> Vec<String> {
-            self.calls.lock().unwrap().clone()
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| *call != "parked")
+                .cloned()
+                .collect()
+        }
+
+        /// How many times the gate has stood still inside a command.
+        fn times_parked(&self) -> usize {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| *call == "parked")
+                .count()
         }
 
         fn refused(error: &str) -> crate::error::AppError {
@@ -544,7 +687,7 @@ mod tests {
         /// Waits until the gate has stood still inside `count` commands.
         async fn wait_until_parked(&self, times: usize) {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-            while self.calls().iter().filter(|call| *call == "parked").count() < times {
+            while self.times_parked() < times {
                 assert!(
                     tokio::time::Instant::now() < deadline,
                     "the gate was never reached: {:?}",
@@ -589,6 +732,12 @@ mod tests {
             if self.poll_fails.load(Ordering::SeqCst) {
                 return Err(Self::refused("ndsctl state failed"));
             }
+            if mac == NEW_MAC {
+                let event = self.when_new_address_is_polled.lock().unwrap().take();
+                if let Some(event) = event {
+                    event();
+                }
+            }
             let used = self
                 .readings
                 .lock()
@@ -619,7 +768,7 @@ mod tests {
 
     struct Rig {
         tickets: Mutex<TicketState>,
-        sessions: Mutex<SessionManager>,
+        sessions: Arc<Mutex<SessionManager>>,
         portal: Arc<FakePortal>,
         /// This rig's own directory for session records, handed to the route
         /// directly: `TOLLGATE_TEST_CONFIG_DIR` is process-wide, and tests
@@ -631,7 +780,7 @@ mod tests {
         fn new() -> Self {
             Rig {
                 tickets: Mutex::new(TicketState::new()),
-                sessions: Mutex::new(SessionManager::new()),
+                sessions: Arc::new(Mutex::new(SessionManager::new())),
                 portal: Arc::new(FakePortal::new()),
                 dir: tempfile::tempdir().unwrap(),
             }
@@ -704,6 +853,13 @@ mod tests {
 
         async fn session_at(&self, mac: &str) -> Option<CustomerSession> {
             self.sessions.lock().await.get_session(mac).cloned()
+        }
+
+        /// The session at `mac` runs out: nothing renews it, and the monitor
+        /// has not come round to drop it yet.
+        async fn run_out(&self, mac: &str) {
+            let mut sessions = self.sessions.lock().await;
+            sessions.sessions.get_mut(mac).unwrap().expiry = 1;
         }
 
         /// What the gate was asked, in order.
@@ -1256,7 +1412,7 @@ mod tests {
         rig.rebind(NEW_MAC, &ticket).await;
 
         let moved = rig.session_at(NEW_MAC).await.unwrap();
-        assert_eq!(moved.attachment_baseline, 150);
+        assert_eq!(moved.attachment_baseline, Some(150));
         assert_eq!(moved.used, 400, "the carried total, no more");
     }
 
@@ -1389,7 +1545,7 @@ mod tests {
             format!(r#"{{"status":1,"mac":"{NEW_MAC}","usage":"400/1000"}}"#)
         );
         let moved = rig.session_at(NEW_MAC).await.unwrap();
-        assert_eq!(moved.attachment_baseline, 0, "nothing was read");
+        assert_eq!(moved.attachment_baseline, None, "nothing was read");
         assert_eq!(
             moved.rebind_from.as_deref(),
             Some(CLIENT_MAC),
@@ -1405,5 +1561,210 @@ mod tests {
             Some(CLIENT_MAC),
             "on disk too: the file never says finished about a move whose baseline it does not have"
         );
+    }
+
+    /// A ticket says its session was live when the ticket was issued, and
+    /// nothing about the moment it is used. A session that has run out since
+    /// has nothing left to deliver, and a gate opened for it would be open
+    /// with no session behind it: the monitor drops the record without a gate
+    /// to close.
+    #[tokio::test]
+    async fn a_ticket_for_a_session_that_has_run_out_moves_nothing() {
+        let rig = Rig::with_session(1_000, 400).await;
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+        rig.run_out(CLIENT_MAC).await;
+
+        let response = rig.rebind(NEW_MAC, &ticket).await;
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            body_of(response, StatusCode::FORBIDDEN).await,
+            TICKET_INVALID
+        );
+        assert!(
+            !rig.calls().iter().any(|call| call.starts_with("grant")),
+            "nothing is opened: {:?}",
+            rig.calls()
+        );
+        assert!(rig.session_at(NEW_MAC).await.is_none(), "and nothing moved");
+        assert!(rig.session_at(CLIENT_MAC).await.is_some());
+    }
+
+    /// The gate is opened with the session lock released, so the session can
+    /// run out, or be replaced, between the move and the open. Nothing is
+    /// opened for a session that is over, and the gate at the address it came
+    /// from is closed.
+    #[tokio::test]
+    async fn a_session_that_runs_out_before_its_new_address_is_opened_gets_nothing_opened() {
+        let rig = Arc::new(Rig::with_session(1_000, 400).await);
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+        {
+            let sessions = rig.sessions.clone();
+            rig.portal.while_asking_for_the_new_address(move || {
+                sessions
+                    .try_lock()
+                    .unwrap()
+                    .sessions
+                    .get_mut(NEW_MAC)
+                    .unwrap()
+                    .expiry = 1;
+            });
+        }
+
+        let response = rig.rebind(NEW_MAC, &ticket).await;
+
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            body_of(response, StatusCode::FORBIDDEN).await,
+            TICKET_INVALID
+        );
+        assert_eq!(
+            rig.calls(),
+            [
+                format!("probe {CLIENT_MAC}"),
+                format!("poll {CLIENT_MAC}"),
+                format!("poll {NEW_MAC}"),
+                format!("revoke {CLIENT_MAC}"),
+            ],
+            "nothing is opened, and the old address is closed"
+        );
+        let moved = rig.session_at(NEW_MAC).await.unwrap();
+        assert_eq!(
+            moved.rebind_from, None,
+            "the record is left as any session that has run out is, for the monitor to drop"
+        );
+    }
+
+    /// A purchase that takes the record's place at the new address opens its
+    /// own gate. The session is put back where it stood, with its ticket, and
+    /// the rebind can be retried.
+    #[tokio::test]
+    async fn a_purchase_at_the_new_address_puts_the_moved_session_back() {
+        let rig = Arc::new(Rig::with_session(1_000, 400).await);
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+        {
+            let sessions = rig.sessions.clone();
+            rig.portal.while_asking_for_the_new_address(move || {
+                sessions
+                    .try_lock()
+                    .unwrap()
+                    .create_session(NEW_MAC, 7_000, "bytes", 3600);
+            });
+        }
+
+        let response = rig.rebind(NEW_MAC, &ticket).await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            body_of(response, StatusCode::INTERNAL_SERVER_ERROR).await,
+            REBIND_FAILED
+        );
+        assert!(
+            !rig.calls().iter().any(|call| call.starts_with("grant")),
+            "the rebind opens nothing: {:?}",
+            rig.calls()
+        );
+        let back = rig
+            .session_at(CLIENT_MAC)
+            .await
+            .expect("back where it stood");
+        assert_eq!((back.allotment, back.used), (1_000, 400));
+        assert_eq!(back.rebind_from, None);
+        assert_eq!(
+            rig.session_at(NEW_MAC).await.unwrap().allotment,
+            7_000,
+            "and the purchase is neither removed nor overwritten"
+        );
+
+        let response = rig.rebind(NEW_MAC, &ticket).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the ticket still names the session, so the rebind can be retried"
+        );
+    }
+
+    /// The session can run out while its new address is being opened. A gate
+    /// opened for a session that is over is closed again: nothing else would
+    /// close it.
+    #[tokio::test]
+    async fn a_session_that_runs_out_while_its_new_address_is_being_opened_gets_it_closed_again() {
+        let rig = Arc::new(Rig::with_session(1_000, 400).await);
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+        rig.portal.park_gates();
+
+        let rebind = {
+            let rig = rig.clone();
+            tokio::spawn(async move { rig.rebind(NEW_MAC, &ticket).await })
+        };
+        rig.portal.wait_until_parked(1).await;
+        assert!(
+            rig.calls().iter().any(|call| call.starts_with("grant")),
+            "the gate is inside the open: {:?}",
+            rig.calls()
+        );
+        rig.run_out(NEW_MAC).await;
+        // Then the close of the old address, and the close of the new one.
+        rig.portal.let_one_gate_command_go();
+        rig.portal.wait_until_parked(2).await;
+        rig.portal.let_one_gate_command_go();
+        rig.portal.wait_until_parked(3).await;
+        rig.portal.let_one_gate_command_go();
+
+        let response = rebind.await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            body_of(response, StatusCode::FORBIDDEN).await,
+            TICKET_INVALID
+        );
+        assert_eq!(
+            rig.calls(),
+            [
+                format!("probe {CLIENT_MAC}"),
+                format!("poll {CLIENT_MAC}"),
+                format!("poll {NEW_MAC}"),
+                format!("grant {NEW_MAC}"),
+                format!("revoke {CLIENT_MAC}"),
+                format!("revoke {NEW_MAC}"),
+            ],
+            "the address that was just opened is closed again"
+        );
+    }
+
+    /// The baseline is what keeps traffic that is not the customer's off the
+    /// moved session. It is saved before anything is opened, with the move
+    /// still marked unfinished, so that a recovery can tell it from one it
+    /// has yet to read, and never reads again over traffic the customer has
+    /// used since.
+    #[tokio::test]
+    async fn the_metering_baseline_is_on_disk_before_the_new_address_is_opened() {
+        let rig = Arc::new(Rig::with_session(1_000, 400).await);
+        rig.reading_at(NEW_MAC, 150);
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+        rig.portal.park_gates();
+
+        let rebind = {
+            let rig = rig.clone();
+            tokio::spawn(async move { rig.rebind(NEW_MAC, &ticket).await })
+        };
+        rig.portal.wait_until_parked(1).await;
+
+        let on_disk = SessionManager::load_from_disk(rig.dir.path());
+        let saved = on_disk.get_session(NEW_MAC).expect("the move is on disk");
+        assert_eq!(
+            saved.attachment_baseline,
+            Some(150),
+            "the baseline is on disk while the gate is still inside the open"
+        );
+        assert_eq!(
+            saved.rebind_from.as_deref(),
+            Some(CLIENT_MAC),
+            "and the move still says it is unfinished"
+        );
+
+        rig.portal.let_one_gate_command_go();
+        rig.portal.wait_until_parked(2).await;
+        rig.portal.let_one_gate_command_go();
+        assert_eq!(rebind.await.unwrap().status(), StatusCode::OK);
     }
 }
