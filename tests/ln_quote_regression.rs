@@ -108,6 +108,9 @@ async fn sub_minimum_amount_rejected_before_invoice_creation() {
             tollgate_module_basic_rust::rate_limiter::RateLimiter::new(1000),
         ),
         ln_quotes: std::sync::Arc::new(QuoteStore::load(cfg_dir.path())),
+        tickets: std::sync::Arc::new(tokio::sync::Mutex::new(
+            tollgate_module_basic_rust::session::ticket::TicketState::new(),
+        )),
     };
 
     let addr: std::net::SocketAddr = "127.0.0.1:59999".parse().unwrap();

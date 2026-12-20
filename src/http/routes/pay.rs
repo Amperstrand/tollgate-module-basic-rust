@@ -15,6 +15,7 @@
 use crate::config;
 use crate::http::AppState;
 use crate::mac_resolver::{get_client_ip, get_mac_address};
+use crate::monitor::open_paid_gate;
 use crate::nostr_event;
 use crate::payment_journal;
 use axum::extract::{ConnectInfo, State};
@@ -337,7 +338,7 @@ pub async fn handle_pay(
                             "idempotent replay: session already active, returning current grant"
                         );
                         drop(sessions);
-                        let _ = state.portal.grant_access(&mac).await;
+                        let _ = open_paid_gate(&state.sessions, state.portal.as_ref(), &mac).await;
                         return session_granted_event(&state, &mac, remaining);
                     }
                 }
@@ -352,7 +353,7 @@ pub async fn handle_pay(
             let mut sessions = state.sessions.lock().await;
             sessions.create_session(&mac, allotment, &state.config.metric, 3600);
             drop(sessions);
-            let _ = state.portal.grant_access(&mac).await;
+            let _ = open_paid_gate(&state.sessions, state.portal.as_ref(), &mac).await;
             return session_granted_event(&state, &mac, allotment);
         }
     }
@@ -668,6 +669,10 @@ pub async fn handle_pay(
             json,
         );
     }
+    // Until the gate below has answered, a rebind moves neither this record
+    // nor anything into its address: the rollback below puts back exactly
+    // the record the payment changed.
+    let changed = sessions.mark_provisional(&mac);
     drop(sessions);
 
     // Open the gate to grant network access via ndsctl. Failure rolls the
@@ -676,7 +681,8 @@ pub async fn handle_pay(
     // ambiguous (Codex P1 on #52): the token is spent, the session is
     // rolled back, and reconciliation re-grants on a later attempt/boot
     // instead of stranding it behind a terminal `received`.
-    if let Err(e) = state.portal.grant_access(&mac).await {
+    let opened = open_paid_gate(&state.sessions, state.portal.as_ref(), &mac).await;
+    if let Err(e) = opened {
         tracing::warn!(mac = %mac, error = %e, "failed to open gate; rolling session back");
         let _ = payment_journal::append_entry(
             &cfg_dir,
@@ -686,7 +692,12 @@ pub async fn handle_pay(
             },
         );
         let mut sessions = state.sessions.lock().await;
-        sessions.rollback_session(&mac, snapshot);
+        if !sessions.rollback_session(&mac, changed, snapshot) {
+            tracing::error!(
+                mac = %mac,
+                "the record a payment is rolling back is no longer at its address: nothing was undone"
+            );
+        }
         sessions
             .save_now(&crate::config::config_dir())
             .unwrap_or_else(|err| {
@@ -713,6 +724,7 @@ pub async fn handle_pay(
             json,
         );
     }
+    state.sessions.lock().await.payment_settled(&mac);
 
     // Terminal journal append AFTER the gate opens (Codex P1 on #52,
     // round 2): `received` MEANS "session granted AND gate open". A crash

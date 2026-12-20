@@ -39,6 +39,9 @@ fn make_test_state() -> Arc<AppState> {
         verifier,
         rate_limiter,
         ln_quotes,
+        tickets: Arc::new(tokio::sync::Mutex::new(
+            crate::session::ticket::TicketState::new(),
+        )),
     })
 }
 
