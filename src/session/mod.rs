@@ -76,20 +76,53 @@ pub struct CustomerSession {
     pub ticket_handle: Option<String>,
     #[serde(skip)]
     pub ticket_expires_at: u64,
-    /// Set by a rebind when it moves the record, and cleared once the move's
-    /// gate work has been attempted to its end: the address the session
-    /// moved from. It is saved with the move, so a process that dies between
-    /// saving the move and opening the new address leaves a record that says
-    /// its gates are not known complete, and the monitor finishes the work:
-    /// the new address opened, then the old one closed. Without it, that
-    /// crash left a paid session with no gate and nothing to repair it, since
-    /// its payment had settled and no journal entry drove a recovery.
+    /// The address a rebind moved the session from, while the move is not
+    /// finished: the new address's gate not known open, its metering
+    /// baseline not established, the old address's gate not closed. Set by
+    /// the move and saved with it, so a process that dies before the end
+    /// leaves a record that says so, and the monitor finishes the work:
+    /// baseline first, then the new address opened, then the old one closed.
+    /// Without it, that crash left a paid session with no gate and nothing
+    /// to repair it, since the payment had settled and no journal entry
+    /// drove a recovery.
+    ///
+    /// While it is set the monitor neither meters nor revokes the session:
+    /// its counters belong to an attachment that is not delivered yet. It is
+    /// cleared only together with an established baseline, so the file never
+    /// says "finished" about a move whose baseline was never read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rebind_from: Option<String>,
 }
 
 fn is_zero(value: &u64) -> bool {
     *value == 0
+}
+
+/// Two sessions paid for at one address, kept as one: what a second payment
+/// at an address with a live session does (`add_allotment`), applied to a
+/// whole session instead of an amount. Nothing either paid for is dropped.
+/// The record keeps the newer session's start, and takes the older's ticket
+/// only if it has none: a ticket names one session, and a session carries
+/// one handle.
+fn topped_up(mut standing: CustomerSession, added: CustomerSession) -> CustomerSession {
+    standing.allotment += added.allotment;
+    if standing.metric == added.metric && added.metric == "bytes" {
+        // A byte meter is what the session consumed before its attachment
+        // plus what the attachment has used since its baseline. The other
+        // session's consumption is carried.
+        standing.carried += added.used;
+        standing.used += added.used;
+    }
+    standing.applied_grants.extend(added.applied_grants);
+    if standing.last_grant_id.is_none() {
+        standing.last_grant_id = added.last_grant_id;
+    }
+    standing.expiry = standing.expiry.max(added.expiry);
+    if standing.ticket_handle.is_none() {
+        standing.ticket_handle = added.ticket_handle;
+        standing.ticket_expires_at = added.ticket_expires_at;
+    }
+    standing
 }
 
 /// Session manager with disk persistence to `sessions.json`.
@@ -673,37 +706,60 @@ impl SessionManager {
         })))
     }
 
-    /// Put the records back exactly as they stood before a move: for when the
-    /// new attachment could not be authorized. The customer keeps the access
-    /// they already had, the ticket stays valid, and the rebind can simply be
-    /// retried.
-    pub fn rebind_roll_back(
-        &mut self,
-        new_mac: &str,
-        before: CustomerSession,
-        displaced: Option<CustomerSession>,
-    ) {
-        // The new address is the rebind's to undo only while it still holds
-        // the record the rebind put there. A session bought at that address
-        // while the gate was being opened is not: it replaced the moved
-        // record, so neither may it be removed, nor the record the move
-        // displaced be put back over it.
-        let still_holds_the_moved_record = self
-            .sessions
-            .get(new_mac)
-            .is_some_and(|s| s.ticket_handle == before.ticket_handle);
-        if still_holds_the_moved_record {
-            self.sessions.remove(new_mac);
-            if let Some(displaced) = displaced {
-                self.sessions.insert(new_mac.to_string(), displaced);
+    /// Put the session back for when the new attachment could not be
+    /// authorized. The customer keeps the access they already had, the
+    /// ticket stays valid, and the rebind can simply be retried.
+    ///
+    /// The gate is opened with the session lock released, so payments can
+    /// land while it is being opened, and none of them may be undone here:
+    ///
+    /// - A top-up at the new address extended the moved record: same handle,
+    ///   more allotment. What it added goes back with the session.
+    /// - A session of its own replaced the moved record there. It is left
+    ///   alone, and the record the move displaced is not put back over it.
+    /// - A session was bought at the old address meanwhile. Both are paid
+    ///   for, so the old one returns as a top-up of the new one, which is
+    ///   what a second payment at an address with a live session does.
+    pub fn rebind_roll_back(&mut self, moved: Box<MovedSession>) {
+        let MovedSession {
+            before,
+            displaced,
+            moved,
+        } = *moved;
+        let new_mac = moved.mac.clone();
+        let mut back = before;
+
+        if let Some(standing) = self.sessions.get(&new_mac) {
+            if standing.ticket_handle == moved.ticket_handle {
+                back.allotment += standing.allotment.saturating_sub(moved.allotment);
+                for id in standing.applied_grants.difference(&moved.applied_grants) {
+                    back.applied_grants.insert(id.clone());
+                }
+                if standing.last_grant_id != moved.last_grant_id {
+                    back.last_grant_id = standing.last_grant_id.clone();
+                }
+                back.expiry = back.expiry.max(standing.expiry);
+                self.sessions.remove(&new_mac);
+                if let Some(displaced) = displaced {
+                    self.sessions.insert(new_mac, displaced);
+                }
             }
         }
-        self.sessions.insert(before.mac.clone(), before);
+
+        match self.sessions.remove(&back.mac) {
+            None => {
+                self.sessions.insert(back.mac.clone(), back);
+            }
+            Some(bought) => {
+                let merged = topped_up(bought, back);
+                self.sessions.insert(merged.mac.clone(), merged);
+            }
+        }
     }
 
-    /// The gate work of the move that brought the session to `mac` has been
-    /// attempted to its end. Until then the record says otherwise, and the
-    /// monitor finishes the work.
+    /// The move that brought the session to `mac` is finished: its baseline
+    /// stands and its gate work has been attempted to the end. Until then
+    /// the record says otherwise, and the monitor finishes the work.
     pub fn rebind_gates_attempted(&mut self, mac: &str) {
         if let Some(session) = self.sessions.get_mut(mac) {
             session.rebind_from = None;

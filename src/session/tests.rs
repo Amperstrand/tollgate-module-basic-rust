@@ -846,18 +846,15 @@ fn a_rollback_puts_the_records_back_exactly() {
     mgr.create_session(NEW, 50, "bytes", 3600);
     let displaced_before = mgr.get_session(NEW).unwrap().clone();
 
-    let RebindMove::Moved(moved) = mgr.rebind_move(OLD, NEW, "hndl", None).unwrap() else {
-        panic!("the record was expected to move")
+    let moved = match mgr.rebind_move(OLD, NEW, "hndl", None).unwrap() {
+        RebindMove::Moved(moved) => moved,
+        RebindMove::AlreadyHere(_) => panic!("the record was expected to move"),
     };
     assert!(moved.displaced.is_some());
     assert!(mgr.get_session(OLD).is_none());
+    let before = moved.before.clone();
 
-    let MovedSession {
-        before,
-        displaced,
-        moved: _,
-    } = *moved;
-    mgr.rebind_roll_back(NEW, before.clone(), displaced);
+    mgr.rebind_roll_back(moved);
 
     let restored = mgr.get_session(OLD).expect("back under its old address");
     assert_eq!(persisted(restored), persisted(&before));
@@ -874,16 +871,17 @@ fn a_rollback_puts_the_records_back_exactly() {
 fn a_rollback_leaves_a_session_bought_at_the_new_address_meanwhile() {
     let mut mgr = SessionManager::new();
     ticketed(&mut mgr, OLD, 1_000, "bytes");
-    let RebindMove::Moved(moved) = mgr.rebind_move(OLD, NEW, "hndl", None).unwrap() else {
-        panic!("the record was expected to move")
+    let moved = match mgr.rebind_move(OLD, NEW, "hndl", None).unwrap() {
+        RebindMove::Moved(moved) => moved,
+        RebindMove::AlreadyHere(_) => panic!("the record was expected to move"),
     };
 
     // The gate is being opened without the session lock held: a purchase can
     // land at the new address in the meantime.
     let purchase = mgr.create_session(NEW, 7_000, "bytes", 3600);
 
-    let before = moved.before;
-    mgr.rebind_roll_back(NEW, before.clone(), None);
+    let before = moved.before.clone();
+    mgr.rebind_roll_back(moved);
 
     assert_eq!(persisted(mgr.get_session(OLD).unwrap()), persisted(&before));
     assert_eq!(
@@ -948,6 +946,7 @@ fn a_rollback_leaves_a_session_bought_over_the_moved_record_alone() {
         moved.displaced.is_some(),
         "the case needs a record that gave way"
     );
+    let before = moved.before.clone();
 
     // The gate is opened with the session lock released: a purchase lands
     // at the new address meanwhile, and replaces the moved record there.
@@ -955,7 +954,7 @@ fn a_rollback_leaves_a_session_bought_over_the_moved_record_alone() {
     let purchase = mgr.get_session(NEW).unwrap().clone();
     assert_eq!(purchase.allotment, 7_000);
 
-    mgr.rebind_roll_back(NEW, moved.before, moved.displaced);
+    mgr.rebind_roll_back(moved);
 
     assert_eq!(
         persisted(mgr.get_session(NEW).unwrap()),
@@ -965,12 +964,84 @@ fn a_rollback_leaves_a_session_bought_over_the_moved_record_alone() {
     let back = mgr
         .get_session(OLD)
         .expect("the session is back where it stood");
-    assert_eq!(back.allotment, 1_000);
+    assert_eq!(persisted(back), persisted(&before));
     assert_eq!(
         back.rebind_from, None,
         "and carries no note of a move to finish"
     );
     assert_eq!(mgr.sessions.len(), 2);
+}
+
+#[test]
+fn a_rollback_carries_a_top_up_of_the_moved_record_back_with_the_session() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    mgr.update_usage(OLD, 400);
+    let moved = match mgr.rebind_move(OLD, NEW, "hndl", None).unwrap() {
+        RebindMove::Moved(moved) => moved,
+        RebindMove::AlreadyHere(_) => panic!("the record was expected to move"),
+    };
+
+    // The gate is being opened with the session lock released: a payment
+    // lands at the new address meanwhile. A top-up extends the record it
+    // finds standing there, which is the moved one, and keeps its handle.
+    mgr.add_allotment(NEW, "bytes", 5_000, 3600, Some("ln:top-up"));
+    assert_eq!(mgr.get_session(NEW).unwrap().allotment, 6_000);
+
+    mgr.rebind_roll_back(moved);
+
+    let back = mgr
+        .get_session(OLD)
+        .expect("the session is back where it stood");
+    assert_eq!(back.allotment, 6_000, "both payments are on it");
+    assert_eq!(back.used, 400, "and its meter");
+    assert!(
+        back.applied_grants.contains("ln:top-up"),
+        "under the id a retried settlement of that payment asks for"
+    );
+    assert!(mgr.has_grant(OLD, "ln:top-up"));
+    assert_eq!(
+        back.ticket_handle.as_deref(),
+        Some("hndl"),
+        "the ticket still names it"
+    );
+    assert_eq!(back.rebind_from, None);
+    assert!(mgr.get_session(NEW).is_none());
+}
+
+#[test]
+fn a_rollback_keeps_a_session_bought_at_the_old_address_meanwhile() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    mgr.update_usage(OLD, 400);
+    let moved = match mgr.rebind_move(OLD, NEW, "hndl", None).unwrap() {
+        RebindMove::Moved(moved) => moved,
+        RebindMove::AlreadyHere(_) => panic!("the record was expected to move"),
+    };
+
+    // The gate is being opened with the session lock released: a payment
+    // lands at the address the session has left meanwhile, as a quote paid
+    // from there does when it settles late.
+    mgr.add_allotment(OLD, "bytes", 2_000, 3600, Some("ln:late"));
+
+    mgr.rebind_roll_back(moved);
+
+    let at_old = mgr
+        .get_session(OLD)
+        .expect("a session stands at the old address");
+    assert_eq!(
+        at_old.allotment, 3_000,
+        "both payments are on it: neither is undone"
+    );
+    assert_eq!(at_old.used, 400, "with the old session's meter carried");
+    assert!(at_old.applied_grants.contains("ln:late"));
+    assert!(mgr.has_grant(OLD, "ln:late"));
+    assert_eq!(
+        at_old.ticket_handle.as_deref(),
+        Some("hndl"),
+        "the ticket still names the session, so the rebind can be retried"
+    );
+    assert!(mgr.get_session(NEW).is_none());
 }
 
 #[test]

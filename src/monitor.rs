@@ -5,12 +5,19 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::portal::CaptivePortal;
+use crate::session::ticket::TicketState;
 use crate::session::SessionManager;
 
 pub struct Monitor {
     sessions: Arc<Mutex<SessionManager>>,
     portal: Arc<dyn CaptivePortal>,
+    /// Held by a rebind for as long as it is making a move. The monitor
+    /// takes it to finish a move no process got to the end of, so that the
+    /// two never work on one move.
+    tickets: Arc<Mutex<TicketState>>,
     interval_secs: u64,
+    /// Where the session records live.
+    config_dir: std::path::PathBuf,
 }
 
 fn now_secs() -> u64 {
@@ -25,11 +32,17 @@ fn is_time_metric(metric: &str) -> bool {
 }
 
 impl Monitor {
-    pub fn new(sessions: Arc<Mutex<SessionManager>>, portal: Arc<dyn CaptivePortal>) -> Self {
+    pub fn new(
+        sessions: Arc<Mutex<SessionManager>>,
+        portal: Arc<dyn CaptivePortal>,
+        tickets: Arc<Mutex<TicketState>>,
+    ) -> Self {
         Monitor {
             sessions,
             portal,
+            tickets,
             interval_secs: 2,
+            config_dir: crate::config::config_dir(),
         }
     }
 
@@ -38,15 +51,22 @@ impl Monitor {
         self
     }
 
+    pub fn with_config_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.config_dir = dir.into();
+        self
+    }
+
     pub fn start(self) -> JoinHandle<()> {
         let interval = Duration::from_secs(self.interval_secs.max(1));
         let sessions = self.sessions;
         let portal = self.portal;
+        let tickets = self.tickets;
+        let config_dir = self.config_dir;
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             loop {
                 ticker.tick().await;
-                run_tick(&sessions, &portal).await;
+                run_tick(&sessions, &portal, &tickets, &config_dir).await;
             }
         })
     }
@@ -59,19 +79,98 @@ struct SessionSnapshot {
     granted_at: u64,
     carried: u64,
     attachment_baseline: u64,
-    /// Where a rebind moved the session from and has not finished the gate
-    /// work of, if anywhere.
-    rebind_from: Option<String>,
 }
 
-async fn run_tick(sessions: &Arc<Mutex<SessionManager>>, portal: &Arc<dyn CaptivePortal>) {
+async fn run_tick(
+    sessions: &Arc<Mutex<SessionManager>>,
+    portal: &Arc<dyn CaptivePortal>,
+    tickets: &Mutex<TicketState>,
+    config_dir: &std::path::Path,
+) {
     let now = now_secs();
+
+    // A move that no rebind is making and that is not finished: what a
+    // process that died mid-move leaves behind. A rebind holds the ticket
+    // lock from before it moves a record until the move is finished, and so
+    // does this, so the two never work on one move. Without that, the
+    // monitor could finish a live rebind's gates and then watch that rebind
+    // fail and put the session back, leaving an open gate with no session.
+    let mut finished: Vec<String> = Vec::new();
+    {
+        let _rebinds = tickets.lock().await;
+        let unfinished: Vec<(String, String, String)> = {
+            let mgr = sessions.lock().await;
+            mgr.sessions
+                .iter()
+                .filter(|(_, session)| session.expiry > now && session.rebind_from.is_some())
+                .map(|(mac, session)| {
+                    (
+                        mac.clone(),
+                        session.rebind_from.clone().unwrap_or_default(),
+                        session.metric.clone(),
+                    )
+                })
+                .collect()
+        };
+        for (mac, from, metric) in &unfinished {
+            // The baseline first: what the new address's counters read
+            // before it was delivered is not the customer's. Until it is
+            // read the move is not finished, whatever else is done.
+            if metric == "bytes" {
+                match portal.poll_usage(mac).await {
+                    Ok((reading, _)) => {
+                        sessions.lock().await.set_attachment_baseline(mac, reading);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            mac = %mac,
+                            error = %e,
+                            "finishing an interrupted rebind: could not read the new address's counters, retrying next tick"
+                        );
+                        continue;
+                    }
+                }
+            }
+            if let Err(e) = portal.grant_access(mac).await {
+                tracing::warn!(
+                    mac = %mac,
+                    error = %e,
+                    "finishing an interrupted rebind: could not open the new address, retrying next tick"
+                );
+                continue;
+            }
+            if from != mac {
+                if let Err(e) = portal.revoke_access(from).await {
+                    tracing::error!(
+                        mac = %mac,
+                        previous = %from,
+                        error = %e,
+                        "finishing an interrupted rebind: the session is open at its new address, but could NOT confirm the previous one is closed"
+                    );
+                }
+            }
+            sessions.lock().await.rebind_gates_attempted(mac);
+            finished.push(mac.clone());
+        }
+        // Written now rather than left to the debounced flush: a repaired
+        // move is rare, and the file should stop saying "unfinished" as soon
+        // as one is.
+        if !finished.is_empty() {
+            if let Err(e) = sessions.lock().await.save_now(config_dir) {
+                tracing::warn!(error = %e, "could not save a finished rebind");
+            }
+        }
+    }
 
     let snapshots: Vec<SessionSnapshot> = {
         let mgr = sessions.lock().await;
         mgr.sessions
             .iter()
-            .filter(|(_, s)| s.expiry > now)
+            // A session whose move is not finished is neither metered nor
+            // revoked: its counters belong to an attachment that is not
+            // delivered yet, and reading them as its usage would revoke a
+            // session over traffic that is not its customer's.
+            .filter(|(_, s)| s.expiry > now && s.rebind_from.is_none())
             .map(|(mac, s)| SessionSnapshot {
                 mac: mac.clone(),
                 metric: s.metric.clone(),
@@ -79,48 +178,12 @@ async fn run_tick(sessions: &Arc<Mutex<SessionManager>>, portal: &Arc<dyn Captiv
                 granted_at: s.granted_at,
                 carried: s.carried,
                 attachment_baseline: s.attachment_baseline,
-                rebind_from: s.rebind_from.clone(),
             })
             .collect()
     };
 
     let mut updates: Vec<(String, u64)> = Vec::new();
     let mut to_revoke: Vec<String> = Vec::new();
-
-    // The gate work of a rebind that no process got to the end of: the
-    // record says where the session moved from. A process that dies between
-    // saving a move and opening the new address leaves a paid session with
-    // no gate, and nothing else repairs that, since the payment had settled.
-    // Finish it, make before break, on as many ticks as the gate takes.
-    let interrupted: Vec<(String, String)> = snapshots
-        .iter()
-        .filter_map(|snap| {
-            let from = snap.rebind_from.as_deref()?;
-            Some((snap.mac.clone(), from.to_string()))
-        })
-        .collect();
-    let mut finished: Vec<String> = Vec::new();
-    for (mac, from) in &interrupted {
-        if let Err(e) = portal.grant_access(mac).await {
-            tracing::warn!(
-                mac = %mac,
-                error = %e,
-                "finishing an interrupted rebind: could not open the new address, retrying next tick"
-            );
-            continue;
-        }
-        if from != mac {
-            if let Err(e) = portal.revoke_access(from).await {
-                tracing::error!(
-                    mac = %mac,
-                    previous = %from,
-                    error = %e,
-                    "finishing an interrupted rebind: the session is open at its new address, but could NOT confirm the previous one is closed"
-                );
-            }
-        }
-        finished.push(mac.clone());
-    }
 
     for snap in &snapshots {
         if snap.metric == "bytes" {
@@ -156,9 +219,6 @@ async fn run_tick(sessions: &Arc<Mutex<SessionManager>>, portal: &Arc<dyn Captiv
 
     {
         let mut mgr = sessions.lock().await;
-        for mac in &finished {
-            mgr.rebind_gates_attempted(mac);
-        }
         for (mac, used) in &updates {
             mgr.update_usage(mac, *used);
         }
@@ -166,11 +226,11 @@ async fn run_tick(sessions: &Arc<Mutex<SessionManager>>, portal: &Arc<dyn Captiv
             mgr.revoke_session(mac);
         }
         mgr.cleanup_expired();
-        if !updates.is_empty() || !to_revoke.is_empty() || !finished.is_empty() {
-            if let Err(e) = mgr.save_to_disk(&crate::config::config_dir()) {
+        if !updates.is_empty() || !to_revoke.is_empty() {
+            if let Err(e) = mgr.save_to_disk(config_dir) {
                 tracing::warn!(error = %e, "failed to persist session updates to disk");
             }
-        } else if let Err(e) = mgr.flush_if_dirty(&crate::config::config_dir()) {
+        } else if let Err(e) = mgr.flush_if_dirty(config_dir) {
             tracing::warn!(error = %e, "failed to flush dirty sessions to disk");
         }
     }
@@ -189,6 +249,13 @@ mod tests {
     use async_trait::async_trait;
     use std::collections::HashMap;
     use std::sync::Mutex as StdMutex;
+
+    /// One tick, with the ticket lock and the records to itself.
+    async fn tick(sessions: &Arc<Mutex<SessionManager>>, portal: &Arc<dyn CaptivePortal>) {
+        let tickets = Mutex::new(TicketState::new());
+        let dir = tempfile::tempdir().unwrap();
+        run_tick(sessions, portal, &tickets, dir.path()).await;
+    }
 
     struct MockPortal {
         usage_map: StdMutex<HashMap<String, u64>>,
@@ -284,7 +351,10 @@ mod tests {
     async fn test_monitor_creates_and_starts() {
         let sessions = Arc::new(Mutex::new(SessionManager::new()));
         let portal: Arc<dyn CaptivePortal> = Arc::new(MockPortal::new());
-        let monitor = Monitor::new(sessions, portal).with_interval(1);
+        let dir = tempfile::tempdir().unwrap();
+        let monitor = Monitor::new(sessions, portal, Arc::new(Mutex::new(TicketState::new())))
+            .with_interval(1)
+            .with_config_dir(dir.path());
         let handle = monitor.start();
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!handle.is_finished(), "monitor task should be running");
@@ -303,7 +373,14 @@ mod tests {
         }
 
         let portal: Arc<dyn CaptivePortal> = mock.clone();
-        let monitor = Monitor::new(sessions.clone(), portal).with_interval(1);
+        let dir = tempfile::tempdir().unwrap();
+        let monitor = Monitor::new(
+            sessions.clone(),
+            portal,
+            Arc::new(Mutex::new(TicketState::new())),
+        )
+        .with_interval(1)
+        .with_config_dir(dir.path());
         let handle = monitor.start();
 
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -329,7 +406,14 @@ mod tests {
             mgr.create_session("aa:bb:cc:dd:ee:03", 1, "milliseconds", 3600);
         }
 
-        let monitor = Monitor::new(sessions.clone(), portal).with_interval(1);
+        let dir = tempfile::tempdir().unwrap();
+        let monitor = Monitor::new(
+            sessions.clone(),
+            portal,
+            Arc::new(Mutex::new(TicketState::new())),
+        )
+        .with_interval(1)
+        .with_config_dir(dir.path());
         let handle = monitor.start();
 
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -354,7 +438,14 @@ mod tests {
         }
 
         let portal: Arc<dyn CaptivePortal> = mock.clone();
-        let monitor = Monitor::new(sessions.clone(), portal).with_interval(1);
+        let dir = tempfile::tempdir().unwrap();
+        let monitor = Monitor::new(
+            sessions.clone(),
+            portal,
+            Arc::new(Mutex::new(TicketState::new())),
+        )
+        .with_interval(1)
+        .with_config_dir(dir.path());
         let handle = monitor.start();
 
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -386,7 +477,7 @@ mod tests {
         let portal: Arc<dyn CaptivePortal> = mock.clone();
 
         mock.set_usage("aa:bb:cc:dd:ee:03", 600);
-        run_tick(&sessions, &portal).await;
+        tick(&sessions, &portal).await;
         assert_eq!(
             sessions
                 .lock()
@@ -399,7 +490,7 @@ mod tests {
 
         // The address no longer answers: what a rotation looks like from here.
         mock.set_fail_poll(true);
-        run_tick(&sessions, &portal).await;
+        tick(&sessions, &portal).await;
         let mgr = sessions.lock().await;
         let session = mgr
             .get_session("aa:bb:cc:dd:ee:03")
@@ -413,7 +504,7 @@ mod tests {
 
         mock.set_fail_poll(false);
         mock.set_usage("aa:bb:cc:dd:ee:03", 900);
-        run_tick(&sessions, &portal).await;
+        tick(&sessions, &portal).await;
         assert_eq!(
             sessions
                 .lock()
@@ -440,7 +531,7 @@ mod tests {
 
         // The counter already includes the 100 bytes before the baseline.
         mock.set_usage("aa:bb:cc:dd:ee:04", 150);
-        run_tick(&sessions, &portal).await;
+        tick(&sessions, &portal).await;
         assert_eq!(
             sessions
                 .lock()
@@ -452,7 +543,7 @@ mod tests {
         );
 
         mock.set_usage("aa:bb:cc:dd:ee:04", 160);
-        run_tick(&sessions, &portal).await;
+        tick(&sessions, &portal).await;
         assert!(
             sessions
                 .lock()
@@ -475,7 +566,7 @@ mod tests {
         let portal: Arc<dyn CaptivePortal> = mock.clone();
 
         mock.set_usage("aa:bb:cc:dd:ee:05", 400);
-        run_tick(&sessions, &portal).await;
+        tick(&sessions, &portal).await;
         assert_eq!(
             sessions
                 .lock()
@@ -486,99 +577,178 @@ mod tests {
             400
         );
     }
+
     const MOVED_TO: &str = "02:11:22:33:44:66";
     const MOVED_FROM: &str = "02:11:22:33:44:55";
 
-    /// What a crash between a rebind's save and its gate work leaves on
-    /// disk: the move, saved, with no process left to finish it. Built the
-    /// way the route builds it and read back the way a boot reads it.
-    async fn interrupted_rebind() -> Arc<Mutex<SessionManager>> {
+    /// A move saved and not finished: what a process that died in the middle
+    /// of one leaves on disk. Built the way the route builds it, and read
+    /// back the way a boot reads it. The directory stays alive as long as the
+    /// test, so the file can be read afterwards.
+    fn unfinished_move() -> (tempfile::TempDir, Arc<Mutex<SessionManager>>) {
         let mut before = SessionManager::new();
         before.create_session(MOVED_FROM, 1_000_000, "bytes", 3600);
         before.update_usage(MOVED_FROM, 400);
-        let session = before.sessions.get_mut(MOVED_FROM).unwrap();
-        session.ticket_handle = Some("hndl".to_string());
+        before.sessions.get_mut(MOVED_FROM).unwrap().ticket_handle = Some("hndl".to_string());
         let dir = tempfile::tempdir().unwrap();
         before
             .rebind_move(MOVED_FROM, MOVED_TO, "hndl", None)
             .expect("the record moves");
         before.save_now(dir.path()).unwrap();
-        Arc::new(Mutex::new(SessionManager::load_from_disk(dir.path())))
+        let sessions = Arc::new(Mutex::new(SessionManager::load_from_disk(dir.path())));
+        (dir, sessions)
+    }
+
+    /// The note that a move is not finished, on the moved record.
+    async fn note_of(sessions: &Arc<Mutex<SessionManager>>) -> Option<String> {
+        sessions
+            .lock()
+            .await
+            .get_session(MOVED_TO)
+            .unwrap()
+            .rebind_from
+            .clone()
     }
 
     #[tokio::test]
-    async fn an_interrupted_rebind_is_finished_on_the_next_tick() {
+    async fn an_unfinished_move_is_finished_on_the_next_tick_from_the_baseline_up() {
+        let (dir, sessions) = unfinished_move();
+        assert_eq!(note_of(&sessions).await.as_deref(), Some(MOVED_FROM));
         let mock = Arc::new(MockPortal::new());
-        let sessions = interrupted_rebind().await;
-        assert_eq!(
-            sessions
-                .lock()
-                .await
-                .get_session(MOVED_TO)
-                .unwrap()
-                .rebind_from
-                .as_deref(),
-            Some(MOVED_FROM),
-            "the saved move says its gate work is not done"
-        );
+        // The new address's counters already stand somewhere: traffic that
+        // is not the customer's.
+        mock.set_usage(MOVED_TO, 9_000);
         let portal: Arc<dyn CaptivePortal> = mock.clone();
+        let tickets = Mutex::new(TicketState::new());
 
-        run_tick(&sessions, &portal).await;
+        run_tick(&sessions, &portal, &tickets, dir.path()).await;
 
         assert_eq!(
             mock.calls(),
             [format!("grant {MOVED_TO}"), format!("revoke {MOVED_FROM}")],
             "the new address is opened, and only then is the old one closed"
         );
+        let session = sessions.lock().await.get_session(MOVED_TO).unwrap().clone();
         assert_eq!(
-            sessions
-                .lock()
-                .await
-                .get_session(MOVED_TO)
-                .unwrap()
-                .rebind_from,
-            None,
-            "and the record stops saying the work is pending"
+            session.rebind_from, None,
+            "and the record stops saying the move is unfinished"
+        );
+        assert_eq!(
+            session.attachment_baseline, 9_000,
+            "metered from where the new address's counters stood"
+        );
+        assert_eq!(
+            session.used, 400,
+            "so that traffic which is not the customer's is not charged to them"
+        );
+        let on_disk = SessionManager::load_from_disk(dir.path());
+        let saved = on_disk.get_session(MOVED_TO).unwrap();
+        assert_eq!(
+            saved.rebind_from, None,
+            "written at once, not left to a later flush"
+        );
+        assert_eq!(
+            saved.attachment_baseline, 9_000,
+            "together with the baseline"
         );
     }
 
     #[tokio::test]
-    async fn an_interrupted_rebind_waits_for_the_gate_before_closing_the_old_address() {
+    async fn an_unfinished_move_is_neither_metered_nor_revoked_and_keeps_the_old_address_open() {
+        let (_dir, sessions) = unfinished_move();
         let mock = Arc::new(MockPortal::new());
-        let sessions = interrupted_rebind().await;
+        // Read as the customer's usage, this would exhaust the session many
+        // times over.
+        mock.set_usage(MOVED_TO, 90_000_000);
+        mock.set_fail_grant(true);
         let portal: Arc<dyn CaptivePortal> = mock.clone();
 
-        // The gate is taking nobody, as right after a boot.
-        mock.set_fail_grant(true);
-        run_tick(&sessions, &portal).await;
-        assert!(
-            !mock.was_revoked(MOVED_FROM),
-            "make before break: the old address stays open while the new one cannot be"
-        );
-        assert_eq!(
-            sessions
-                .lock()
-                .await
-                .get_session(MOVED_TO)
-                .unwrap()
-                .rebind_from
-                .as_deref(),
-            Some(MOVED_FROM),
-            "and the work stays pending"
-        );
+        tick(&sessions, &portal).await;
+
+        // The guard is released before the tick below, which takes the lock.
+        {
+            let mgr = sessions.lock().await;
+            let session = mgr.get_session(MOVED_TO).expect("the session stands");
+            assert_eq!(
+                session.used, 400,
+                "traffic at an address the session is not delivered to yet is not charged"
+            );
+            assert_eq!(
+                session.rebind_from.as_deref(),
+                Some(MOVED_FROM),
+                "the move stays unfinished"
+            );
+            assert!(
+                !mock.was_revoked(MOVED_TO),
+                "and the session is not revoked over it"
+            );
+            assert!(
+                !mock.was_revoked(MOVED_FROM),
+                "make before break: the old address stays open while the new one cannot be"
+            );
+        }
 
         mock.set_fail_grant(false);
-        run_tick(&sessions, &portal).await;
+        tick(&sessions, &portal).await;
         assert!(mock.was_granted(MOVED_TO));
         assert!(mock.was_revoked(MOVED_FROM));
+        assert_eq!(note_of(&sessions).await, None);
         assert_eq!(
-            sessions
-                .lock()
-                .await
-                .get_session(MOVED_TO)
-                .unwrap()
-                .rebind_from,
-            None
+            sessions.lock().await.get_session(MOVED_TO).unwrap().used,
+            400
         );
+    }
+
+    #[tokio::test]
+    async fn finishing_a_move_waits_for_the_rebind_that_owns_it() {
+        let (_dir, sessions) = unfinished_move();
+        let mock = Arc::new(MockPortal::new());
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+        let tickets = Arc::new(Mutex::new(TicketState::new()));
+
+        // A rebind is in flight. It holds the ticket lock for as long as it
+        // works on the move.
+        let held = tickets.lock().await;
+        let monitor = tokio::spawn({
+            let sessions = sessions.clone();
+            let portal = portal.clone();
+            let tickets = tickets.clone();
+            async move {
+                let dir = tempfile::tempdir().unwrap();
+                run_tick(&sessions, &portal, &tickets, dir.path()).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!monitor.is_finished(), "the monitor waits for the lock");
+        assert!(mock.calls().is_empty(), "and touches no gate meanwhile");
+
+        drop(held);
+        monitor.await.unwrap();
+        assert!(mock.was_granted(MOVED_TO));
+        assert!(mock.was_revoked(MOVED_FROM));
+        assert_eq!(note_of(&sessions).await, None);
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_move_stays_unfinished_while_its_baseline_cannot_be_read() {
+        let (_dir, sessions) = unfinished_move();
+        let mock = Arc::new(MockPortal::new());
+        mock.set_fail_poll(true);
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        tick(&sessions, &portal).await;
+        assert!(
+            mock.calls().is_empty(),
+            "no gate is touched before the baseline is known"
+        );
+        assert_eq!(note_of(&sessions).await.as_deref(), Some(MOVED_FROM));
+
+        mock.set_fail_poll(false);
+        tick(&sessions, &portal).await;
+        assert_eq!(
+            mock.calls(),
+            [format!("grant {MOVED_TO}"), format!("revoke {MOVED_FROM}")]
+        );
+        assert_eq!(note_of(&sessions).await, None);
     }
 }

@@ -530,7 +530,8 @@ async fn main() {
     let monitor_handle = {
         let sessions = state.sessions.clone();
         let portal = state.portal.clone();
-        monitor::Monitor::new(sessions, portal).start()
+        let tickets = state.tickets.clone();
+        monitor::Monitor::new(sessions, portal, tickets).start()
     };
 
     // Re-register configured mints that failed at boot (mint/WAN down when

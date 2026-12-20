@@ -164,10 +164,11 @@ async fn rebind_session(
         );
     };
 
-    // Held from verification until the new attachment is open, so two
-    // rebinds presenting one ticket cannot interleave. Go keeps its lock
-    // through the final gate command too; this releases it first, since
-    // nothing after the open reads or writes ticket state.
+    // Held from verification until the move is finished, as Go holds its
+    // own: two rebinds presenting one ticket cannot interleave. The monitor,
+    // which finishes moves no process got to the end of, takes the same
+    // lock. So a move that says it is unfinished is, under that lock, one no
+    // rebind is making.
     let mut tickets = tickets.lock().await;
 
     let verified = match tickets.verify(&ticket) {
@@ -253,7 +254,7 @@ async fn rebind_session(
                         error = %error,
                         "Session rebind failed: the moved session could not be saved"
                     );
-                    sessions.rebind_roll_back(mac, moved.before.clone(), moved.displaced.clone());
+                    sessions.rebind_roll_back(moved);
                     return refuse(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "rebind-failed",
@@ -277,23 +278,27 @@ async fn rebind_session(
         }
     };
 
+    let usage = format!("{}/{}", moved.moved.used, moved.moved.allotment);
+
     // The ticket now names the new address, like the record does.
     let attachment_before = tickets.move_attachment(&verified.handle, mac);
 
-    // The new attachment is metered against its own baseline. If the gate
-    // cannot report its counters yet the baseline stays zero: that
-    // under-counts this attachment until its next reading, which is the
-    // honest direction to err in, and it cannot drop the carried total, which
-    // is already on the record.
-    if moved.moved.metric == "bytes" {
+    // The new attachment is metered against its own baseline: what its
+    // counters read before it was delivered is not the customer's. A move
+    // is finished only with its baseline established, so when the gate
+    // cannot report the counters the move is left unfinished here, and the
+    // monitor establishes it on its next tick.
+    let mut baseline_set = moved.moved.metric != "bytes";
+    if !baseline_set {
         match portal.poll_usage(mac).await {
             Ok((reading, _)) => {
                 sessions.lock().await.set_attachment_baseline(mac, reading);
+                baseline_set = true;
             }
             Err(error) => tracing::warn!(
                 mac,
                 error = %error,
-                "session rebind: could not read the new attachment's counters, so its metering starts from zero"
+                "session rebind: could not read the new attachment's counters; its metering baseline is left for the monitor to establish"
             ),
         }
     }
@@ -312,7 +317,7 @@ async fn rebind_session(
             "Session rebind failed: could not authorize the new attachment"
         );
         let mut sessions = sessions.lock().await;
-        sessions.rebind_roll_back(mac, moved.before, moved.displaced);
+        sessions.rebind_roll_back(moved);
         if let Err(error) = sessions.save_now(config_dir) {
             tracing::error!(
                 mac,
@@ -330,8 +335,6 @@ async fn rebind_session(
             "could not rebind the session",
         );
     }
-    drop(tickets);
-
     // Make before break: only now is the previous attachment's gate torn
     // down. Left open, it would be an open, unmetered gate on an address the
     // session no longer tracks. A failed close is not a close, and is
@@ -348,20 +351,21 @@ async fn rebind_session(
         }
     }
 
-    // The move's gate work has been attempted to its end, successes and
-    // reported failures alike: the record stops saying otherwise. Saved by
-    // the monitor's next flush rather than now, so a rebind costs one flash
-    // write; a crash before it merely has the monitor repeat an open and a
-    // close that were already done.
-    {
+    // The move is finished: its gate work has been attempted to its end,
+    // successes and reported failures alike, and its baseline stands. The
+    // record stops saying otherwise, and the monitor's next flush writes it
+    // with the baseline, in one file: the two are never saved apart, so the
+    // file never says "finished" about a move whose baseline it does not
+    // have. Until that flush a crash merely has the monitor redo an open and
+    // a close that were already done.
+    if baseline_set {
         let mut sessions = sessions.lock().await;
         sessions.rebind_gates_attempted(mac);
         if let Err(error) = sessions.save_to_disk(config_dir) {
-            tracing::warn!(mac, error = %error, "session rebind: could not mark the move's gate work as done");
+            tracing::warn!(mac, error = %error, "session rebind: could not mark the move as finished");
         }
     }
 
-    let usage = format!("{}/{}", moved.moved.used, moved.moved.allotment);
     tracing::info!(mac, previous, usage, "Session rebind completed");
     answer(
         StatusCode::OK,
@@ -497,6 +501,9 @@ mod tests {
         revoke_fails: AtomicBool,
         poll_fails: AtomicBool,
         calls: std::sync::Mutex<Vec<String>>,
+        /// Set by a test that needs the gate to take its time.
+        gates_park: AtomicBool,
+        resumed: tokio::sync::Notify,
     }
 
     impl FakePortal {
@@ -509,6 +516,8 @@ mod tests {
                 revoke_fails: AtomicBool::new(false),
                 poll_fails: AtomicBool::new(false),
                 calls: std::sync::Mutex::new(Vec::new()),
+                gates_park: AtomicBool::new(false),
+                resumed: tokio::sync::Notify::new(),
             }
         }
 
@@ -523,12 +532,43 @@ mod tests {
         fn refused(error: &str) -> crate::error::AppError {
             crate::error::AppError::Internal(error.to_string())
         }
+
+        fn park_gates(&self) {
+            self.gates_park.store(true, Ordering::SeqCst);
+        }
+
+        fn let_one_gate_command_go(&self) {
+            self.resumed.notify_one();
+        }
+
+        /// Waits until the gate has stood still inside `count` commands.
+        async fn wait_until_parked(&self, times: usize) {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while self.calls().iter().filter(|call| *call == "parked").count() < times {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the gate was never reached: {:?}",
+                    self.calls()
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        /// Stands still inside a gate command until the test lets it go, and
+        /// says so first.
+        async fn wait_if_parked(&self) {
+            if self.gates_park.load(Ordering::SeqCst) {
+                self.note("parked");
+                self.resumed.notified().await;
+            }
+        }
     }
 
     #[async_trait]
     impl CaptivePortal for FakePortal {
         async fn grant_access(&self, mac: &str) -> Result<(), crate::error::AppError> {
             self.note(&format!("grant {mac}"));
+            self.wait_if_parked().await;
             if self.grant_fails.load(Ordering::SeqCst) {
                 return Err(Self::refused("ndsctl auth failed"));
             }
@@ -537,6 +577,7 @@ mod tests {
 
         async fn revoke_access(&self, mac: &str) -> Result<(), crate::error::AppError> {
             self.note(&format!("revoke {mac}"));
+            self.wait_if_parked().await;
             if self.revoke_fails.load(Ordering::SeqCst) {
                 return Err(Self::refused("ndsctl deauth failed"));
             }
@@ -1285,6 +1326,84 @@ mod tests {
         assert_eq!(
             usable_mac(Some(" 02:11:22:33:44:55 ".to_string())),
             Some(CLIENT_MAC.to_string())
+        );
+    }
+    /// The monitor finishes moves under the ticket lock, on the strength that
+    /// a move saying it is unfinished is not one a rebind is making. That
+    /// holds only if a rebind keeps the lock for as long as it works on the
+    /// gates: through the close of the old address too, not only the open of
+    /// the new one.
+    #[tokio::test]
+    async fn a_rebind_holds_the_ticket_lock_for_as_long_as_it_works_on_the_gates() {
+        let rig = Arc::new(Rig::with_session(1_000, 400).await);
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+        rig.portal.park_gates();
+
+        let rebind = {
+            let rig = rig.clone();
+            tokio::spawn(async move { rig.rebind(NEW_MAC, &ticket).await })
+        };
+        rig.portal.wait_until_parked(1).await;
+        assert!(
+            rig.tickets.try_lock().is_err(),
+            "held while the new address is being opened: {:?}",
+            rig.portal.calls()
+        );
+        rig.portal.let_one_gate_command_go();
+
+        rig.portal.wait_until_parked(2).await;
+        assert!(
+            rig.tickets.try_lock().is_err(),
+            "and while the old address is being closed: {:?}",
+            rig.portal.calls()
+        );
+        rig.portal.let_one_gate_command_go();
+
+        assert_eq!(rebind.await.unwrap().status(), StatusCode::OK);
+        assert!(
+            rig.tickets.try_lock().is_ok(),
+            "released once the move is done"
+        );
+    }
+
+    /// The baseline is what keeps traffic that is not the customer's off the
+    /// moved session. A move is called finished only with it: when the gate
+    /// cannot report the new address's counters the record keeps saying the
+    /// move is unfinished, on disk too, and the monitor reads the baseline
+    /// and finishes the move on its next tick.
+    #[tokio::test]
+    async fn a_rebind_whose_new_counters_cannot_be_read_leaves_the_move_unfinished() {
+        let rig = Rig::with_session(1_000, 400).await;
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+        rig.portal.poll_fails.store(true, Ordering::SeqCst);
+
+        let response = rig.rebind(NEW_MAC, &ticket).await;
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the gate is open, so the customer has access"
+        );
+        assert_eq!(
+            body_of(response, StatusCode::OK).await,
+            format!(r#"{{"status":1,"mac":"{NEW_MAC}","usage":"400/1000"}}"#)
+        );
+        let moved = rig.session_at(NEW_MAC).await.unwrap();
+        assert_eq!(moved.attachment_baseline, 0, "nothing was read");
+        assert_eq!(
+            moved.rebind_from.as_deref(),
+            Some(CLIENT_MAC),
+            "and the move says it is not finished"
+        );
+        {
+            let sessions = rig.sessions.lock().await;
+            sessions.flush_if_dirty(rig.dir.path()).unwrap();
+        }
+        let on_disk = SessionManager::load_from_disk(rig.dir.path());
+        assert_eq!(
+            on_disk.get_session(NEW_MAC).unwrap().rebind_from.as_deref(),
+            Some(CLIENT_MAC),
+            "on disk too: the file never says finished about a move whose baseline it does not have"
         );
     }
 }
