@@ -134,6 +134,41 @@ impl SessionState {
     }
 }
 
+/// What a rebind did to the record (Go `RebindSession`, the part under the
+/// session lock). The gate work around it is the caller's, which is why a
+/// move carries what to put back if the new attachment cannot be authorized.
+#[derive(Debug, Clone)]
+pub enum RebindMove {
+    /// The session is already delivered to the address asked for. Nothing
+    /// changed.
+    AlreadyHere(CustomerSession),
+    /// The record moved to the new address.
+    Moved(Box<MovedSession>),
+}
+
+/// A record that moved, with what it displaced.
+#[derive(Debug, Clone)]
+pub struct MovedSession {
+    /// The record as it stood, to be put back under its old address.
+    pub before: CustomerSession,
+    /// The record that stood at the new address, if one did, to be put back
+    /// with it.
+    pub displaced: Option<CustomerSession>,
+    /// The record as it now stands.
+    pub moved: CustomerSession,
+}
+
+/// Why a rebind moved nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebindRefusal {
+    /// Go `ErrTicketUnknown`: no session stands at the address the ticket
+    /// names, or the one that does is not the session the ticket was issued
+    /// for. A handle names one session: a session retired and bought again
+    /// under the same MAC is a different session, and an old ticket must not
+    /// move it.
+    Unknown,
+}
+
 impl SessionManager {
     /// Create a new empty SessionManager.
     pub fn new() -> Self {
@@ -166,32 +201,7 @@ impl SessionManager {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        // Preserve the prior ids ONLY when the prior session is LIVE:
-        // a live prior's allotment carries those ids' value. An EXPIRED
-        // prior's ids must retire to tombstones instead — their value is
-        // NOT in the replacement, and a hitchhiking id would make a
-        // sibling grant look delivered (Codex P1 on #68, round 16).
-        if let Some(prior) = self.sessions.get(mac) {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            if prior.expiry <= now || prior.used >= prior.allotment {
-                self.retire_grants(prior);
-            }
-        }
-        let prior_grants = self
-            .sessions
-            .get(mac)
-            .filter(|s| {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                s.expiry > now && s.used < s.allotment
-            })
-            .map(|s| s.applied_grants.clone())
-            .unwrap_or_default();
+        let prior_grants = self.grants_a_replacement_inherits(mac);
         let session = CustomerSession {
             mac: mac.to_string(),
             allotment,
@@ -208,6 +218,34 @@ impl SessionManager {
         };
         self.sessions.insert(mac.to_string(), session.clone());
         session
+    }
+
+    /// The grant ids a record that replaces the one at `mac` must keep: a
+    /// LIVE prior's ids (their value is carried by the live allotment), while
+    /// an EXPIRED prior's ids are retired to tombstones instead — their value
+    /// is NOT in the replacement, and a hitchhiking id would make a sibling
+    /// grant look delivered (Codex P1 on #68, round 16).
+    fn grants_a_replacement_inherits(&mut self, mac: &str) -> std::collections::HashSet<String> {
+        if let Some(prior) = self.sessions.get(mac) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            if prior.expiry <= now || prior.used >= prior.allotment {
+                self.retire_grants(prior);
+            }
+        }
+        self.sessions
+            .get(mac)
+            .filter(|s| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                s.expiry > now && s.used < s.allotment
+            })
+            .map(|s| s.applied_grants.clone())
+            .unwrap_or_default()
     }
 
     /// Add allotment to an existing session, or create a new one if none
@@ -535,6 +573,100 @@ impl SessionManager {
     pub fn update_usage(&mut self, mac: &str, reading: u64) {
         if let Some(s) = self.sessions.get_mut(mac) {
             s.used = s.carried + reading.saturating_sub(s.attachment_baseline);
+        }
+    }
+
+    /// Move the session a ticket names to `new_mac` (Go `RebindSession`, the
+    /// part under the session lock). `live_reading` is the gate's latest
+    /// reading for the attachment being left, when it gave one.
+    ///
+    /// Three things hold, as in Go. The meter is carried: the new record
+    /// starts from what the session had consumed, or from the live reading
+    /// if that is higher, so a rotation can never walk the meter backwards.
+    /// The start time and expiry are copied, never recomputed. And nothing
+    /// moves unless the record at `previous` is the one the ticket was issued
+    /// for.
+    pub fn rebind_move(
+        &mut self,
+        previous: &str,
+        new_mac: &str,
+        handle: &str,
+        live_reading: Option<u64>,
+    ) -> Result<RebindMove, RebindRefusal> {
+        let session = self
+            .sessions
+            .get(previous)
+            .cloned()
+            .ok_or(RebindRefusal::Unknown)?;
+        if session.ticket_handle.as_deref() != Some(handle) {
+            return Err(RebindRefusal::Unknown);
+        }
+        if previous == new_mac {
+            return Ok(RebindMove::AlreadyHere(session));
+        }
+
+        let mut moved = session.clone();
+        moved.mac = new_mac.to_string();
+        if moved.metric == "bytes" {
+            let recorded = session.used.saturating_sub(session.carried);
+            let live = live_reading
+                .map(|reading| reading.saturating_sub(session.attachment_baseline))
+                .unwrap_or(0);
+            moved.carried = session.carried + recorded.max(live);
+            moved.attachment_baseline = 0;
+            moved.used = moved.carried;
+        }
+
+        // A record standing at the new address gives way exactly as it would
+        // to a purchase there: its outstanding grant ids are not discarded.
+        let inherited = self.grants_a_replacement_inherits(new_mac);
+        let displaced = self.sessions.insert(new_mac.to_string(), moved);
+        self.sessions.remove(previous);
+        let moved = self
+            .sessions
+            .get_mut(new_mac)
+            .expect("the record was just inserted");
+        moved.applied_grants.extend(inherited);
+        Ok(RebindMove::Moved(Box::new(MovedSession {
+            before: session,
+            displaced,
+            moved: moved.clone(),
+        })))
+    }
+
+    /// Put the records back exactly as they stood before a move: for when the
+    /// new attachment could not be authorized. The customer keeps the access
+    /// they already had, the ticket stays valid, and the rebind can simply be
+    /// retried.
+    pub fn rebind_roll_back(
+        &mut self,
+        new_mac: &str,
+        before: CustomerSession,
+        displaced: Option<CustomerSession>,
+    ) {
+        // Only the moved record is taken away: a session bought at the new
+        // address while the gate was being opened is not the rebind's to undo.
+        let is_the_moved_record = self
+            .sessions
+            .get(new_mac)
+            .is_some_and(|s| s.ticket_handle == before.ticket_handle);
+        if is_the_moved_record {
+            self.sessions.remove(new_mac);
+        }
+        self.sessions.insert(before.mac.clone(), before);
+        if let Some(displaced) = displaced {
+            self.sessions.insert(new_mac.to_string(), displaced);
+        }
+    }
+
+    /// Start metering the attachment at `mac` from a gate reading (Go
+    /// `SetDataBaseline`): its usage is a later reading minus this one, so the
+    /// session's total stands at exactly what it carried. No-op if the session
+    /// doesn't exist.
+    pub fn set_attachment_baseline(&mut self, mac: &str, reading: u64) {
+        if let Some(s) = self.sessions.get_mut(mac) {
+            s.attachment_baseline = reading;
+            s.used = s.carried;
         }
     }
 

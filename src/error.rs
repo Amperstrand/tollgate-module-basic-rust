@@ -104,6 +104,8 @@ pub enum SessionError {
         mac: String,
         attempts: u32,
     },
+    #[error("ndsctl json {mac} answered a client state that could not be read: {reason}")]
+    ClientStateUnreadable { mac: String, reason: String },
 }
 
 // ---------------------------------------------------------------------------

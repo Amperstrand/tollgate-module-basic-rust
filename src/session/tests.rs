@@ -634,3 +634,300 @@ fn update_usage_adds_what_was_carried_and_subtracts_the_baseline() {
     mgr.update_usage("aa:bb:cc:00:00:ff", 10);
     assert!(mgr.get_session("aa:bb:cc:00:00:ff").is_none());
 }
+
+const OLD: &str = "aa:bb:cc:00:00:21";
+const NEW: &str = "aa:bb:cc:00:00:22";
+
+/// A session with a live ticket, as the ticket route leaves it.
+fn ticketed(mgr: &mut SessionManager, mac: &str, allotment: u64, metric: &str) {
+    mgr.create_session(mac, allotment, metric, 3600);
+    let session = mgr.sessions.get_mut(mac).unwrap();
+    session.ticket_handle = Some("hndl".to_string());
+    session.ticket_expires_at = now() + 3600;
+}
+
+fn moved_of(outcome: RebindMove) -> CustomerSession {
+    match outcome {
+        RebindMove::Moved(moved) => moved.moved,
+        RebindMove::AlreadyHere(_) => panic!("the record was expected to move"),
+    }
+}
+
+/// The record as it is written to disk (the ticket binding excepted: it is
+/// memory-only and compared on its own).
+fn persisted(session: &CustomerSession) -> String {
+    serde_json::to_string(session).unwrap()
+}
+
+#[test]
+fn a_rebind_carries_the_meter_and_keeps_the_start_time_and_the_handle() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    mgr.update_usage(OLD, 400);
+    let before = mgr.get_session(OLD).unwrap().clone();
+
+    let moved = moved_of(
+        mgr.rebind_move(OLD, NEW, "hndl", None)
+            .expect("the record moves"),
+    );
+
+    assert_eq!(moved.mac, NEW);
+    assert_eq!(moved.used, 400, "the meter is carried");
+    assert_eq!(moved.carried, 400);
+    assert_eq!(
+        moved.attachment_baseline, 0,
+        "the new attachment starts from its own baseline"
+    );
+    assert_eq!(moved.allotment, before.allotment);
+    assert_eq!(
+        moved.granted_at, before.granted_at,
+        "the start time is copied"
+    );
+    assert_eq!(moved.expiry, before.expiry);
+    assert_eq!(
+        moved.ticket_handle, before.ticket_handle,
+        "the handle stays with the record"
+    );
+    assert_eq!(moved.ticket_expires_at, before.ticket_expires_at);
+    assert!(
+        mgr.get_session(OLD).is_none(),
+        "it no longer stands at the old address"
+    );
+    assert_eq!(persisted(mgr.get_session(NEW).unwrap()), persisted(&moved));
+}
+
+#[test]
+fn the_meter_carried_is_the_higher_of_the_record_and_the_live_reading() {
+    fn carried_after(recorded: u64, carried: u64, baseline: u64, live: Option<u64>) -> u64 {
+        let mut mgr = SessionManager::new();
+        ticketed(&mut mgr, OLD, 10_000, "bytes");
+        {
+            let session = mgr.sessions.get_mut(OLD).unwrap();
+            session.carried = carried;
+            session.attachment_baseline = baseline;
+        }
+        mgr.update_usage(OLD, recorded);
+        moved_of(
+            mgr.rebind_move(OLD, NEW, "hndl", live)
+                .expect("the record moves"),
+        )
+        .carried
+    }
+
+    assert_eq!(
+        carried_after(400, 0, 0, Some(600)),
+        600,
+        "a higher live reading is what the customer had used"
+    );
+    assert_eq!(
+        carried_after(400, 0, 0, Some(200)),
+        400,
+        "a rotation never walks the meter backwards"
+    );
+    assert_eq!(
+        carried_after(400, 0, 0, None),
+        400,
+        "an attachment that cannot be read leaves the record's own reading"
+    );
+    assert_eq!(
+        carried_after(200, 100, 50, Some(260)),
+        310,
+        "a live reading counts from the attachment's baseline"
+    );
+    assert_eq!(carried_after(200, 100, 50, Some(60)), 250);
+}
+
+#[test]
+fn a_rebind_to_the_address_the_session_is_already_at_changes_nothing() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    mgr.update_usage(OLD, 400);
+    let before = mgr.get_session(OLD).unwrap().clone();
+
+    let outcome = mgr
+        .rebind_move(OLD, OLD, "hndl", Some(900))
+        .expect("nothing to refuse");
+
+    assert!(matches!(&outcome, RebindMove::AlreadyHere(s) if persisted(s) == persisted(&before)));
+    assert_eq!(persisted(mgr.get_session(OLD).unwrap()), persisted(&before));
+    assert_eq!(mgr.sessions.len(), 1);
+}
+
+#[test]
+fn a_ticket_moves_only_the_session_it_was_issued_for() {
+    let mut mgr = SessionManager::new();
+    assert!(
+        matches!(
+            mgr.rebind_move(OLD, NEW, "hndl", None),
+            Err(RebindRefusal::Unknown)
+        ),
+        "no session stands at the address the ticket names"
+    );
+
+    mgr.create_session(OLD, 1_000, "bytes", 3600);
+    assert!(
+        matches!(
+            mgr.rebind_move(OLD, NEW, "hndl", None),
+            Err(RebindRefusal::Unknown)
+        ),
+        "a session there has no ticket"
+    );
+
+    {
+        let session = mgr.sessions.get_mut(OLD).unwrap();
+        session.ticket_handle = Some("earlier".to_string());
+    }
+    assert!(
+        matches!(
+            mgr.rebind_move(OLD, NEW, "hndl", None),
+            Err(RebindRefusal::Unknown)
+        ),
+        "a session there was bought again: an old ticket must not move it"
+    );
+
+    let standing = mgr.get_session(OLD).expect("untouched");
+    assert_eq!(standing.ticket_handle.as_deref(), Some("earlier"));
+    assert!(mgr.get_session(NEW).is_none());
+    assert_eq!(mgr.sessions.len(), 1);
+}
+
+#[test]
+fn a_time_session_moves_with_its_clock_and_nothing_carried() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 3_600_000, "milliseconds");
+    mgr.update_usage(OLD, 120_000);
+    let before = mgr.get_session(OLD).unwrap().clone();
+
+    let moved = moved_of(
+        mgr.rebind_move(OLD, NEW, "hndl", Some(999_999))
+            .expect("moves"),
+    );
+
+    assert_eq!(moved.metric, "milliseconds");
+    assert_eq!(moved.used, 120_000, "the time already spent stands");
+    assert_eq!(moved.carried, 0, "only a byte meter is carried");
+    assert_eq!(
+        moved.granted_at, before.granted_at,
+        "the clock is not restarted"
+    );
+    assert_eq!(moved.expiry, before.expiry);
+}
+
+#[test]
+fn the_new_attachment_is_metered_from_its_own_baseline() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    mgr.update_usage(OLD, 400);
+    moved_of(mgr.rebind_move(OLD, NEW, "hndl", None).expect("moves"));
+
+    mgr.set_attachment_baseline(NEW, 150);
+    assert_eq!(
+        mgr.get_session(NEW).unwrap().used,
+        400,
+        "the total stands at what was carried"
+    );
+
+    mgr.update_usage(NEW, 190);
+    assert_eq!(mgr.get_session(NEW).unwrap().used, 440);
+    mgr.update_usage(NEW, 140);
+    assert_eq!(
+        mgr.get_session(NEW).unwrap().used,
+        400,
+        "traffic before the baseline is not the customer's"
+    );
+}
+
+#[test]
+fn a_rollback_puts_the_records_back_exactly() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    mgr.update_usage(OLD, 400);
+    mgr.create_session(NEW, 50, "bytes", 3600);
+    let displaced_before = mgr.get_session(NEW).unwrap().clone();
+
+    let RebindMove::Moved(moved) = mgr.rebind_move(OLD, NEW, "hndl", None).unwrap() else {
+        panic!("the record was expected to move")
+    };
+    assert!(moved.displaced.is_some());
+    assert!(mgr.get_session(OLD).is_none());
+
+    let MovedSession {
+        before,
+        displaced,
+        moved: _,
+    } = *moved;
+    mgr.rebind_roll_back(NEW, before.clone(), displaced);
+
+    let restored = mgr.get_session(OLD).expect("back under its old address");
+    assert_eq!(persisted(restored), persisted(&before));
+    assert_eq!(restored.ticket_handle, before.ticket_handle);
+    assert_eq!(
+        persisted(mgr.get_session(NEW).unwrap()),
+        persisted(&displaced_before),
+        "the record that gave way is back too"
+    );
+    assert_eq!(mgr.sessions.len(), 2);
+}
+
+#[test]
+fn a_rollback_leaves_a_session_bought_at_the_new_address_meanwhile() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    let RebindMove::Moved(moved) = mgr.rebind_move(OLD, NEW, "hndl", None).unwrap() else {
+        panic!("the record was expected to move")
+    };
+
+    // The gate is being opened without the session lock held: a purchase can
+    // land at the new address in the meantime.
+    let purchase = mgr.create_session(NEW, 7_000, "bytes", 3600);
+
+    let before = moved.before;
+    mgr.rebind_roll_back(NEW, before.clone(), None);
+
+    assert_eq!(persisted(mgr.get_session(OLD).unwrap()), persisted(&before));
+    assert_eq!(
+        persisted(mgr.get_session(NEW).unwrap()),
+        persisted(&purchase),
+        "a purchase is not the rebind's to undo"
+    );
+}
+
+#[test]
+fn a_record_at_the_new_address_gives_way_without_losing_its_grant_ids() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    mgr.create_session(NEW, 50, "bytes", 3600);
+    {
+        let session = mgr.sessions.get_mut(NEW).unwrap();
+        session.applied_grants.insert("ln:live".to_string());
+        session.last_grant_id = Some("ln:live".to_string());
+    }
+
+    let moved = moved_of(mgr.rebind_move(OLD, NEW, "hndl", None).expect("moves"));
+
+    assert!(
+        moved.applied_grants.contains("ln:live"),
+        "a live record's ids keep the company of the value they paid for"
+    );
+    assert!(mgr.has_grant(NEW, "ln:live"));
+
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    mgr.create_session(NEW, 50, "bytes", 3600);
+    {
+        let session = mgr.sessions.get_mut(NEW).unwrap();
+        session.expiry = now() - 1;
+        session.applied_grants.insert("ln:old".to_string());
+    }
+
+    let moved = moved_of(mgr.rebind_move(OLD, NEW, "hndl", None).expect("moves"));
+
+    assert!(
+        !moved.applied_grants.contains("ln:old"),
+        "an expired record's ids do not hitchhike"
+    );
+    assert!(
+        mgr.has_grant(NEW, "ln:old"),
+        "they retire, so a late reconciliation cannot grant them again"
+    );
+}

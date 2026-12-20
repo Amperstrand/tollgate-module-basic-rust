@@ -17,6 +17,7 @@
 //! are both no-ops from the portal's perspective.
 
 use crate::error::SessionError;
+use crate::portal::ClientState;
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::sync::Mutex;
@@ -68,6 +69,73 @@ pub async fn close_gate(mac: &str) -> Result<(), SessionError> {
         DEAUTH_RETRY_DELAY_MS,
     )
     .await
+}
+
+/// Ask NoDogSplash about a client without changing anything (`ndsctl json
+/// <mac>`; Go `valve.CheckClientState`). `{}` is a definitive answer that the
+/// address is not registered. Anything that keeps the command from answering
+/// is an error, so a caller can tell "not registered" from "could not say",
+/// and fail open on the second only. One attempt: this is a question, not an
+/// operation that a retry could make succeed.
+pub async fn check_client_state(mac: &str) -> Result<ClientState, SessionError> {
+    let bin = ndsctl_bin();
+
+    // Held for this one call: see NDSCTL_MUTEX docs.
+    let _lock = NDSCTL_MUTEX.lock().await;
+
+    let output = Command::new(bin)
+        .args(["json", mac])
+        .output()
+        .await
+        .map_err(|e| SessionError::GateSpawn {
+            action: "json".to_string(),
+            reason: e.to_string(),
+        })?;
+    if !output.status.success() {
+        return Err(SessionError::GateExhausted {
+            action: "json".to_string(),
+            mac: mac.to_string(),
+            attempts: 1,
+        });
+    }
+    parse_client_state(&String::from_utf8_lossy(&output.stdout), mac)
+}
+
+/// The `state` field of an `ndsctl json` answer (Go `ClientStats`, reduced to
+/// the one field the question is about).
+#[derive(serde::Deserialize)]
+struct ClientStats {
+    #[serde(default)]
+    state: String,
+}
+
+/// Read an `ndsctl json <mac>` answer the command has already given (Go
+/// `CheckClientState`, after the command ran).
+fn parse_client_state(output: &str, mac: &str) -> Result<ClientState, SessionError> {
+    if output.trim() == "{}" {
+        return Ok(ClientState {
+            registered: false,
+            authenticated: false,
+        });
+    }
+    // Parsed as a value first: a struct would accept a JSON array and fill
+    // itself from it field by field, turning an answer that is not a client
+    // into a definite "registered".
+    let unreadable = |reason: String| SessionError::ClientStateUnreadable {
+        mac: mac.to_string(),
+        reason,
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(output).map_err(|e| unreadable(e.to_string()))?;
+    if !value.is_object() {
+        return Err(unreadable("the answer is not a client".to_string()));
+    }
+    let stats: ClientStats =
+        serde_json::from_value(value).map_err(|e| unreadable(e.to_string()))?;
+    Ok(ClientState {
+        registered: true,
+        authenticated: stats.state.eq_ignore_ascii_case("Authenticated"),
+    })
 }
 
 /// Core retry loop around a single ndsctl action. The `bin` argument is the
@@ -331,6 +399,126 @@ exit 0\n";
         assert_eq!(action, "deauth", "close_gate must invoke ndsctl deauth");
     }
 
-    // Serialize the two tests that touch the global NDSCTL_BIN env var.
+    // Serialize the tests that touch the global NDSCTL_BIN env var.
     static ACTION_TEST_LOCK: Mutex<()> = Mutex::const_new(());
+
+    // The probe asks `ndsctl json <mac>` and reports the answer's `state`.
+
+    #[tokio::test]
+    async fn client_state_is_the_json_answer_and_the_command_is_json() {
+        let _guard = ACTION_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = "#!/bin/sh\necho \"$1 $2\" > \"$(dirname \"$0\")/called\"\necho '{\"id\":7,\"ip\":\"10.0.0.7\",\"mac\":\"$2\",\"state\":\"Authenticated\"}'\nexit 0\n";
+        let bin = write_script(dir.path(), "ndsctl", script);
+        std::env::set_var("NDSCTL_BIN", bin.to_str().unwrap());
+
+        let state = check_client_state("aa:bb:cc:dd:ee:ff").await;
+        std::env::remove_var("NDSCTL_BIN");
+
+        assert_eq!(
+            state.expect("the gate answered"),
+            ClientState {
+                registered: true,
+                authenticated: true
+            }
+        );
+        let called = std::fs::read_to_string(dir.path().join("called"))
+            .expect("read called")
+            .trim()
+            .to_string();
+        assert_eq!(called, "json aa:bb:cc:dd:ee:ff", "the probe is read-only");
+    }
+
+    #[test]
+    fn an_empty_client_list_is_a_definite_not_registered() {
+        let not_registered = ClientState {
+            registered: false,
+            authenticated: false,
+        };
+        for output in ["{}", "  {}\n", "{}\n"] {
+            assert_eq!(
+                parse_client_state(output, "aa:bb:cc:dd:ee:ff").expect("an answer"),
+                not_registered,
+                "{output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_listed_client_is_registered_and_its_state_decides_authentication() {
+        let mac = "aa:bb:cc:dd:ee:ff";
+        let listed = |state: &str| {
+            parse_client_state(
+                &format!(r#"{{"id":7,"ip":"192.0.2.7","mac":"{mac}","state":"{state}"}}"#),
+                mac,
+            )
+            .expect("the gate answered")
+        };
+        assert_eq!(
+            listed("Authenticated"),
+            ClientState {
+                registered: true,
+                authenticated: true
+            }
+        );
+        // Go compares the state without regard to case.
+        assert_eq!(
+            listed("authenticated"),
+            ClientState {
+                registered: true,
+                authenticated: true
+            }
+        );
+        for other in ["Preauthenticated", "Denied", ""] {
+            assert_eq!(
+                listed(other),
+                ClientState {
+                    registered: true,
+                    authenticated: false
+                },
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_that_is_not_a_client_is_an_error_not_a_not_registered() {
+        let mac = "aa:bb:cc:dd:ee:ff";
+        for output in ["", "\n", "Client not found", "[]", "null", "{\"state\":7}"] {
+            assert!(
+                matches!(
+                    parse_client_state(output, mac),
+                    Err(SessionError::ClientStateUnreadable { .. })
+                ),
+                "{output:?}: a caller must be able to tell this from not registered"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gate_that_cannot_be_asked_is_an_error() {
+        let _guard = ACTION_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let failing = write_script(
+            dir.path(),
+            "ndsctl",
+            "#!/bin/sh\necho 'ndsctl: not running' >&2\nexit 1\n",
+        );
+        std::env::set_var("NDSCTL_BIN", failing.to_str().unwrap());
+        let refused = check_client_state("aa:bb:cc:dd:ee:ff").await;
+        std::env::remove_var("NDSCTL_BIN");
+        assert!(
+            matches!(refused, Err(SessionError::GateExhausted { .. })),
+            "a non-zero exit is not an answer"
+        );
+
+        let missing = dir.path().join("no-such-ndsctl");
+        std::env::set_var("NDSCTL_BIN", missing.to_str().unwrap());
+        let unspawnable = check_client_state("aa:bb:cc:dd:ee:ff").await;
+        std::env::remove_var("NDSCTL_BIN");
+        assert!(
+            matches!(unspawnable, Err(SessionError::GateSpawn { .. })),
+            "a command that cannot start is not an answer"
+        );
+    }
 }

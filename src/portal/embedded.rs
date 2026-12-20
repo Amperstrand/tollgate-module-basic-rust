@@ -8,7 +8,10 @@ use crate::mac_resolver::resolve_ip_from_mac;
 use {async_trait::async_trait, std::collections::HashMap, std::sync::Mutex};
 
 #[cfg(feature = "embedded-portal")]
-use {super::nft_manager::NftManager, super::CaptivePortal, crate::error::AppError};
+use {
+    super::nft_manager::NftManager, super::CaptivePortal, super::ClientState,
+    crate::error::AppError,
+};
 
 #[cfg(feature = "embedded-portal")]
 pub struct EmbeddedPortal {
@@ -180,6 +183,17 @@ impl CaptivePortal for EmbeddedPortal {
         })
         .await
         .unwrap_or(false)
+    }
+
+    async fn client_state(&self, mac: &str) -> Result<ClientState, AppError> {
+        // This portal holds its own rules, so it can always answer: an
+        // address it lets through is registered and authenticated, and one
+        // it does not is not registered.
+        let authenticated = self.is_authenticated(mac).await;
+        Ok(ClientState {
+            registered: authenticated,
+            authenticated,
+        })
     }
 }
 

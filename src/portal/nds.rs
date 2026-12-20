@@ -1,4 +1,4 @@
-use super::CaptivePortal;
+use super::{CaptivePortal, ClientState};
 use crate::error::AppError;
 use crate::valve;
 use async_trait::async_trait;
@@ -35,5 +35,9 @@ impl CaptivePortal for NdsPortal {
 
     async fn is_authenticated(&self, _mac: &str) -> bool {
         false
+    }
+
+    async fn client_state(&self, mac: &str) -> Result<ClientState, AppError> {
+        valve::check_client_state(mac).await.map_err(AppError::from)
     }
 }
