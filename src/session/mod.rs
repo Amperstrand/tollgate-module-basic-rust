@@ -112,6 +112,13 @@ pub struct CustomerSession {
     /// its counters belong to an attachment that is not delivered yet. It is
     /// cleared only together with an established baseline, so the file never
     /// says "finished" about a move whose baseline was never read.
+    ///
+    /// What every other path owes a record that carries it: nothing drops it
+    /// before the gates at both ends are closed, and the file keeps it past
+    /// the end of its session until then; no payment opens the gate of its
+    /// address, the move does that after the baseline is on disk; a session
+    /// bought at the address takes the note over; and a rebind neither
+    /// carries the record nor puts another in its place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rebind_from: Option<String>,
     /// Which record this is, for as long as the process runs. A reading is
@@ -123,6 +130,15 @@ pub struct CustomerSession {
     /// it outlives a restart.
     #[serde(skip, default = "next_instance")]
     pub instance: u64,
+    /// A payment has added to this record and is about to ask for its gate,
+    /// and will put the record back if it cannot open it. Until then a
+    /// rebind moves neither this record nor anything into its address: the
+    /// payment's rollback undoes exactly what the payment changed, and no
+    /// move may stand in the middle of that. Memory-only: nothing carries it
+    /// past a restart, and nothing needs to, since a payment left undecided
+    /// is the journal's to reconcile.
+    #[serde(skip)]
+    pub provisional: bool,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -244,6 +260,11 @@ pub enum RebindRefusal {
     /// The session the ticket names has run out since the ticket was
     /// issued. There is nothing left to deliver, and the ticket with it.
     Expired,
+    /// Nothing is wrong with the ticket or the session, but the move cannot
+    /// be made now: a move that is not finished, or a payment in flight,
+    /// stands at one of the two addresses. The ticket stays valid, and the
+    /// rebind is to be asked again shortly.
+    TryLater,
 }
 
 /// Whether the session a rebind moved to an address may still be delivered
@@ -296,6 +317,14 @@ impl SessionManager {
             .unwrap_or_default()
             .as_secs();
         let prior_grants = self.grants_a_replacement_inherits(mac);
+        // The address may have been left by a move that was not finished,
+        // its old gate still open. A session bought here takes that over:
+        // the note stays with the address, and the monitor closes the old
+        // gate as it would have for the record that left.
+        let unfinished_from = self
+            .sessions
+            .get(mac)
+            .and_then(|prior| prior.rebind_from.clone());
         let session = CustomerSession {
             mac: mac.to_string(),
             allotment,
@@ -309,8 +338,9 @@ impl SessionManager {
             attachment_baseline: None,
             ticket_handle: None,
             ticket_expires_at: 0,
-            rebind_from: None,
+            rebind_from: unfinished_from,
             instance: next_instance(),
+            provisional: false,
         };
         self.sessions.insert(mac.to_string(), session.clone());
         session
@@ -497,6 +527,7 @@ impl SessionManager {
             ticket_expires_at: 0,
             rebind_from: None,
             instance: next_instance(),
+            provisional: false,
         };
         self.retire_grants(&session);
     }
@@ -564,10 +595,26 @@ impl SessionManager {
         }
         true
     }
-    /// Restore a previously snapshotted session for `mac` (gate-open
-    /// rollback), or remove the session when the snapshot says there was
-    /// none.
-    pub fn rollback_session(&mut self, mac: &str, snapshot: Option<CustomerSession>) {
+    /// Put back what stood at `mac` before a payment changed the record
+    /// there, for when the payment's gate could not be opened: `snapshot`
+    /// as [`Self::snapshot_session`] took it. Done only while the record
+    /// the payment changed, [`CustomerSession::instance`] `instance`, still
+    /// stands at the address. Says whether anything was put back.
+    ///
+    /// The gate is asked with the session lock released, and meanwhile a
+    /// rebind may have carried the record away, or put another session
+    /// there in its place. Undoing by address alone then removed a record
+    /// the payment had never touched, or put a copy of the moved one back
+    /// where the customer no longer was.
+    pub fn rollback_session(
+        &mut self,
+        mac: &str,
+        instance: Option<u64>,
+        snapshot: Option<CustomerSession>,
+    ) -> bool {
+        if self.instance_of(mac) != instance {
+            return false;
+        }
         match snapshot {
             Some(prev) => {
                 self.sessions.insert(mac.to_string(), prev);
@@ -576,6 +623,37 @@ impl SessionManager {
                 self.sessions.remove(mac);
             }
         }
+        true
+    }
+
+    /// A payment has changed the record at `mac`, saved it, and is about
+    /// to ask for its gate: until [`Self::payment_settled`], a rebind moves
+    /// neither that record nor anything into its address. Says which record
+    /// it is, for [`Self::rollback_session`] should the gate not open.
+    pub fn mark_provisional(&mut self, mac: &str) -> Option<u64> {
+        let record = self.sessions.get_mut(mac)?;
+        record.provisional = true;
+        Some(record.instance)
+    }
+
+    /// The payment that asked for the record's gate has its answer, and a
+    /// rebind may move to or from the address again.
+    pub fn payment_settled(&mut self, mac: &str) {
+        if let Some(record) = self.sessions.get_mut(mac) {
+            record.provisional = false;
+        }
+    }
+
+    /// Whether the session at `mac` is an attachment whose move is not
+    /// finished. Its gate is the move's to open, once its metering baseline
+    /// is on disk: a payment made for it adds its allotment and opens
+    /// nothing. Opened here instead, the attachment would be delivered
+    /// before its baseline was taken, and the traffic of that while would
+    /// be nobody's.
+    pub fn gate_is_pending(&self, mac: &str) -> bool {
+        self.sessions
+            .get(mac)
+            .is_some_and(|session| session.rebind_from.is_some())
     }
 
     /// Snapshot a session for a later [`rollback_session`].
@@ -777,8 +855,25 @@ impl SessionManager {
         if session.expiry <= now_secs() {
             return Err(RebindRefusal::Expired);
         }
+        // Nothing moves while a move that is not finished, or a payment in
+        // flight, stands at either address. Both settle within a moment,
+        // and the ticket is as good then. Carrying an unfinished move would
+        // overwrite the one address its record still has to close; putting
+        // another record in its place would drop that address from the
+        // file; and a payment's rollback must find exactly the record the
+        // payment changed.
+        if session.rebind_from.is_some() || session.provisional {
+            return Err(RebindRefusal::TryLater);
+        }
         if previous == new_mac {
             return Ok(RebindMove::AlreadyHere(Box::new(session)));
+        }
+        if self
+            .sessions
+            .get(new_mac)
+            .is_some_and(|there| there.rebind_from.is_some() || there.provisional)
+        {
+            return Err(RebindRefusal::TryLater);
         }
 
         let mut moved = session.clone();
@@ -1037,8 +1132,15 @@ impl SessionManager {
         // would be re-granted. A tombstone without the removal is
         // harmless (the id IS applied); the reverse is fund loss.
         self.save_tombstones(dir)?;
-        let data: Vec<&CustomerSession> =
-            self.sessions.values().filter(|s| s.expiry > now).collect();
+        // An unfinished move is written past the end of its session, until
+        // its gates are retired. It is the only record of two addresses
+        // that may still be open, and a restart without it would leave them
+        // so for good.
+        let data: Vec<&CustomerSession> = self
+            .sessions
+            .values()
+            .filter(|s| s.expiry > now || s.rebind_from.is_some())
+            .collect();
         let json = serde_json::to_string_pretty(&data)?;
         let tmp = dir.join("sessions.json.tmp");
         let mut file = std::fs::File::create(&tmp)?;

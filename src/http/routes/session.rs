@@ -278,6 +278,18 @@ async fn rebind_session(
                     "this session ticket is not valid; request a new one",
                 );
             }
+            Err(RebindRefusal::TryLater) => {
+                tracing::info!(
+                    mac,
+                    previous,
+                    "Session rebind deferred: a move that is not finished, or a payment in flight, stands at one of the addresses"
+                );
+                return refuse(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "rebind-pending",
+                    "the session cannot be moved just now; ask again in a moment",
+                );
+            }
         }
     };
 
@@ -1648,9 +1660,10 @@ mod tests {
         );
     }
 
-    /// A purchase that takes the record's place at the new address opens its
-    /// own gate. The session is put back where it stood, with its ticket, and
-    /// the rebind can be retried.
+    /// A purchase that takes the record's place at the new address is left
+    /// alone. The session is put back where it stood, with its ticket. The
+    /// purchase takes over the note of the unfinished move until recovery
+    /// finishes it, and a rebind into the address waits for that.
     #[tokio::test]
     async fn a_purchase_at_the_new_address_puts_the_moved_session_back() {
         let rig = Arc::new(Rig::with_session(1_000, 400).await);
@@ -1688,6 +1701,31 @@ mod tests {
             7_000,
             "and the purchase is neither removed nor overwritten"
         );
+
+        assert_eq!(
+            rig.session_at(NEW_MAC)
+                .await
+                .unwrap()
+                .rebind_from
+                .as_deref(),
+            Some(CLIENT_MAC),
+            "the purchase took over the note of the move it replaced"
+        );
+        let response = rig.rebind(NEW_MAC, &ticket).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "so a rebind into the address waits until recovery has finished it"
+        );
+
+        // Recovery finishes the move of the purchase's record.
+        rig.sessions
+            .lock()
+            .await
+            .sessions
+            .get_mut(NEW_MAC)
+            .unwrap()
+            .rebind_from = None;
 
         let response = rig.rebind(NEW_MAC, &ticket).await;
         assert_eq!(

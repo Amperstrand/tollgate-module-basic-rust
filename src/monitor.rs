@@ -72,27 +72,17 @@ impl Monitor {
     }
 }
 
-/// What stands at an address as far as the move of one record is concerned.
-/// A purchase can replace the record while a gate is being asked, since no
-/// session lock is held then, so each step asks again before the next.
-#[derive(Debug, PartialEq, Eq)]
-enum Standing {
-    /// The moved record, and its session has not run out.
-    Ours,
-    /// The moved record, and its session has run out.
-    Ended,
-    /// Another session's record, or nothing: a purchase took the address.
-    Taken,
-}
-
-async fn standing(sessions: &Mutex<SessionManager>, mac: &str, instance: u64) -> Standing {
-    match sessions.lock().await.get_session(mac) {
-        Some(session) if session.instance == instance && session.expiry > now_secs() => {
-            Standing::Ours
-        }
-        Some(session) if session.instance == instance => Standing::Ended,
-        _ => Standing::Taken,
-    }
+/// Whether the record a move worked for has run out since. A purchase can
+/// replace the record while a gate is being asked, since no session lock is
+/// held then: what stands there then is another session's, with the note of
+/// the move, and the move is finished for it like any other. Only the record
+/// that moved, found over, ends the move with nothing delivered.
+async fn move_has_run_out(sessions: &Mutex<SessionManager>, mac: &str, instance: u64) -> bool {
+    sessions
+        .lock()
+        .await
+        .get_session(mac)
+        .is_some_and(|session| session.instance == instance && session.expiry <= now_secs())
 }
 
 /// One move a dead process left unfinished, as it stood when the tick began.
@@ -144,25 +134,20 @@ pub(crate) async fn close_vacated_gate(
 }
 
 /// A move is over without being delivered: its session ran out, and its
-/// record still stands (`record_stands`), or a purchase took the new address
-/// and replaced the record. Nothing is left open for it. At the address the
-/// record still stands at, that record is dropped once its gate is seen to.
+/// record still stands. Nothing is left open for it. A gate is closed at
+/// each end of the move, and the record is dropped once its gates are seen
+/// to.
 async fn drop_move(
     sessions: &Mutex<SessionManager>,
     portal: &dyn CaptivePortal,
     mac: &str,
     from: &str,
-    record_stands: bool,
 ) {
-    if record_stands {
-        close_vacated_gate(sessions, portal, mac, ENDING).await;
-    }
+    close_vacated_gate(sessions, portal, mac, ENDING).await;
     if from != mac {
         close_vacated_gate(sessions, portal, from, ENDING).await;
     }
-    if record_stands {
-        sessions.lock().await.retire_ended_move(mac);
-    }
+    sessions.lock().await.retire_ended_move(mac);
 }
 
 struct SessionSnapshot {
@@ -216,7 +201,7 @@ async fn run_tick(
                 .collect()
         };
         for (mac, from) in &ended {
-            drop_move(sessions, portal.as_ref(), mac, from, true).await;
+            drop_move(sessions, portal.as_ref(), mac, from).await;
         }
 
         let unfinished: Vec<InterruptedMove> = {
@@ -277,18 +262,11 @@ async fn run_tick(
                 }
             }
 
-            // Nothing is opened for a session that has run out since, or
-            // that a purchase has replaced at the new address.
-            let before = standing(sessions, mac, *instance).await;
-            if before != Standing::Ours {
-                drop_move(
-                    sessions,
-                    portal.as_ref(),
-                    mac,
-                    from,
-                    before == Standing::Ended,
-                )
-                .await;
+            // Nothing is opened for a session that has run out since. A
+            // purchase that took the address meanwhile carries the note, and
+            // the move is finished for it below like any other.
+            if move_has_run_out(sessions, mac, *instance).await {
+                drop_move(sessions, portal.as_ref(), mac, from).await;
                 continue;
             }
 
@@ -302,19 +280,11 @@ async fn run_tick(
             }
 
             // The session may have run out while its new address was being
-            // opened, or a purchase may have taken the address and replaced
-            // the record. In both cases the gate just opened is that
-            // purchase's own or nobody's, and is never left as this move's.
-            let after = standing(sessions, mac, *instance).await;
-            if after != Standing::Ours {
-                drop_move(
-                    sessions,
-                    portal.as_ref(),
-                    mac,
-                    from,
-                    after == Standing::Ended,
-                )
-                .await;
+            // opened. Nothing is left open for a session that is over. A
+            // purchase that took the address in that while has its gate open
+            // now, and the move is finished for it below.
+            if move_has_run_out(sessions, mac, *instance).await {
+                drop_move(sessions, portal.as_ref(), mac, from).await;
                 continue;
             }
             if from != mac {
@@ -1298,5 +1268,97 @@ mod tests {
             sessions.lock().await.get_session(MAC).unwrap().allotment,
             7_000
         );
+    }
+
+    /// A purchase that takes the place of an unfinished move takes over its
+    /// note. Recovery finishes the move for it: the gate of its address
+    /// opened, once a baseline is on disk, and the address the move came
+    /// from closed, unless a session stands there, as when the rebind that
+    /// made the move failed and put its session back.
+    #[tokio::test]
+    async fn recovery_finishes_a_move_a_purchase_took_over_and_leaves_a_session_back_at_the_old_address_alone(
+    ) {
+        let (_dir, sessions) = unfinished_move();
+        {
+            let mut mgr = sessions.lock().await;
+            mgr.create_session(MOVED_TO, 7_000, "bytes", 3600);
+            mgr.create_session(MOVED_FROM, 9_000, "bytes", 3600);
+        }
+        let mock = Arc::new(MockPortal::new());
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        tick(&sessions, &portal).await;
+
+        assert_eq!(
+            mock.calls(),
+            [format!("grant {MOVED_TO}")],
+            "the purchase's gate is opened, and the old address is left alone: a session stands there"
+        );
+        assert_eq!(
+            note_of(&sessions).await,
+            None,
+            "the note is retired with the move"
+        );
+        assert_eq!(
+            sessions
+                .lock()
+                .await
+                .get_session(MOVED_TO)
+                .unwrap()
+                .allotment,
+            7_000
+        );
+        assert_eq!(
+            sessions
+                .lock()
+                .await
+                .get_session(MOVED_FROM)
+                .unwrap()
+                .allotment,
+            9_000
+        );
+    }
+
+    /// The purchase can land while recovery is opening the new address. The
+    /// address is open then, and the purchase's record stands there with the
+    /// note: the move is finished for it like any other. The old address is
+    /// closed, the note retired, and the purchase's record left as it is.
+    #[tokio::test]
+    async fn a_purchase_taking_over_a_move_as_recovery_opens_its_new_address_gets_it_finished() {
+        let (_dir, sessions) = unfinished_move();
+        let mock = Arc::new(MockPortal::new());
+        {
+            let sessions = sessions.clone();
+            mock.while_inside(format!("grant {MOVED_TO}"), move || {
+                sessions
+                    .try_lock()
+                    .unwrap()
+                    .create_session(MOVED_TO, 7_000, "bytes", 3600);
+            });
+        }
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        tick(&sessions, &portal).await;
+
+        assert_eq!(
+            mock.calls(),
+            [format!("grant {MOVED_TO}"), format!("revoke {MOVED_FROM}"),],
+            "the new address is open, and the old one is closed behind it"
+        );
+        assert_eq!(
+            note_of(&sessions).await,
+            None,
+            "the note is retired with the move"
+        );
+        let purchase = sessions.lock().await.get_session(MOVED_TO).unwrap().clone();
+        assert_eq!(
+            (purchase.allotment, purchase.used, purchase.rebind_from),
+            (7_000, 0, None),
+            "and the purchase's record is left as it is"
+        );
+
+        // It is an ordinary session now.
+        tick(&sessions, &portal).await;
+        assert_eq!(mock.calls().len(), 2, "{:?}", mock.calls());
     }
 }

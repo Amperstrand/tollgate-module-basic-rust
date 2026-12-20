@@ -154,7 +154,8 @@ fn test_rollback_session_restores_snapshot() {
     let original = mgr.create_session("aa:bb:cc:dd:ee:ff", 1000, "bytes", 3600);
     let snapshot = mgr.snapshot_session("aa:bb:cc:dd:ee:ff");
     mgr.add_allotment("aa:bb:cc:dd:ee:ff", "bytes", 500, 3600, None);
-    mgr.rollback_session("aa:bb:cc:dd:ee:ff", snapshot);
+    let changed = mgr.instance_of("aa:bb:cc:dd:ee:ff");
+    mgr.rollback_session("aa:bb:cc:dd:ee:ff", changed, snapshot);
     let s = mgr.get_session("aa:bb:cc:dd:ee:ff").unwrap();
     assert_eq!(
         s.allotment, original.allotment,
@@ -162,7 +163,8 @@ fn test_rollback_session_restores_snapshot() {
     );
 
     let snapshot2 = mgr.snapshot_session("aa:bb:cc:dd:ee:ff");
-    mgr.rollback_session("aa:bb:cc:dd:ee:ff", None);
+    let changed = mgr.instance_of("aa:bb:cc:dd:ee:ff");
+    mgr.rollback_session("aa:bb:cc:dd:ee:ff", changed, None);
     assert!(mgr.get_session("aa:bb:cc:dd:ee:ff").is_none());
     let _ = snapshot2;
 }
@@ -350,6 +352,7 @@ fn cleanup_expired_records_history_for_session_state() {
             ticket_expires_at: 0,
             rebind_from: None,
             instance: next_instance(),
+            provisional: false,
         },
     );
     assert_eq!(mgr.cleanup_expired(), 1);
@@ -511,7 +514,8 @@ fn tombstone_survives_a_rolled_back_recreation() {
         3600,
         Some("pay-undelivered"),
     );
-    mgr.rollback_session("aa:bb:cc:dd:ee:10", snapshot);
+    let changed = mgr.instance_of("aa:bb:cc:dd:ee:10");
+    mgr.rollback_session("aa:bb:cc:dd:ee:10", changed, snapshot);
 
     // The contract: the id is still recognized as applied — the retry
     // takes the tombstone (additive) path, never the new-payment path.
@@ -1341,4 +1345,191 @@ fn a_record_keeps_its_identity_through_a_move_and_an_address_gets_a_new_one() {
     );
     assert!(mgr.occupied(OLD));
     assert!(!mgr.occupied("aa:bb:cc:00:00:99"));
+}
+
+const ELSEWHERE: &str = "aa:bb:cc:00:00:23";
+const YONDER: &str = "aa:bb:cc:00:00:24";
+
+#[test]
+fn an_unfinished_move_is_written_past_the_end_of_its_session_until_its_gates_are_retired() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    moved_of(
+        mgr.rebind_move(OLD, NEW, "hndl", None)
+            .expect("the record moves"),
+    );
+    mgr.sessions.get_mut(NEW).unwrap().expiry = now() - 1;
+
+    // Any payment saves the file. The record must survive that.
+    mgr.save_now(dir.path()).unwrap();
+    let loaded = SessionManager::load_from_disk(dir.path());
+    assert_eq!(
+        loaded.get_session(NEW).unwrap().rebind_from.as_deref(),
+        Some(OLD),
+        "two addresses may still be open, and the record of that outlives the session"
+    );
+
+    mgr.retire_ended_move(NEW);
+    mgr.save_now(dir.path()).unwrap();
+    let loaded = SessionManager::load_from_disk(dir.path());
+    assert!(
+        loaded.get_session(NEW).is_none(),
+        "and goes with the record once its gates are retired"
+    );
+}
+
+#[test]
+fn a_session_bought_where_a_move_is_unfinished_takes_over_its_note() {
+    for made_by in [
+        "a plain purchase",
+        "a reconciled payment",
+        "a settled quote",
+    ] {
+        let mut mgr = SessionManager::new();
+        ticketed(&mut mgr, OLD, 1_000, "bytes");
+        moved_of(
+            mgr.rebind_move(OLD, NEW, "hndl", None)
+                .expect("the record moves"),
+        );
+        assert!(mgr.gate_is_pending(NEW));
+        match made_by {
+            "a plain purchase" => {
+                mgr.create_session(NEW, 7_000, "bytes", 3600);
+            }
+            "a reconciled payment" => {
+                assert!(mgr.apply_grant_once(NEW, 7_000, "bytes", 3600, "ln:one"));
+            }
+            "a settled quote" => {
+                mgr.add_allotment(NEW, "bytes", 7_000, 3600, Some("ln:one"));
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            mgr.get_session(NEW).unwrap().rebind_from.as_deref(),
+            Some(OLD),
+            "made by {made_by}: the gate at OLD is still to be closed, and the note of it stays with the address"
+        );
+        assert!(mgr.gate_is_pending(NEW), "made by {made_by}");
+    }
+
+    // An address where nothing is unfinished has no note to take over.
+    let mut mgr = SessionManager::new();
+    assert_eq!(
+        mgr.create_session(ELSEWHERE, 1, "bytes", 3600).rebind_from,
+        None
+    );
+    assert!(!mgr.gate_is_pending(ELSEWHERE));
+}
+
+#[test]
+fn a_rebind_waits_while_a_move_is_unfinished_at_either_address() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    moved_of(
+        mgr.rebind_move(OLD, NEW, "hndl", None)
+            .expect("the record moves"),
+    );
+    ticketed(&mut mgr, ELSEWHERE, 1_000, "bytes");
+
+    // Carried on, the record would lose the one address it still has to
+    // close.
+    assert_eq!(
+        mgr.rebind_move(NEW, YONDER, "hndl", None).unwrap_err(),
+        RebindRefusal::TryLater
+    );
+    // Displaced, that address would go out of the file with it.
+    assert_eq!(
+        mgr.rebind_move(ELSEWHERE, NEW, "hndl", None).unwrap_err(),
+        RebindRefusal::TryLater
+    );
+    // Asked about the address it is already at, the answer is the same.
+    assert_eq!(
+        mgr.rebind_move(NEW, NEW, "hndl", None).unwrap_err(),
+        RebindRefusal::TryLater
+    );
+    assert_eq!(
+        mgr.get_session(NEW).unwrap().rebind_from.as_deref(),
+        Some(OLD)
+    );
+    assert!(mgr.get_session(YONDER).is_none());
+    assert!(mgr.get_session(ELSEWHERE).is_some());
+
+    // The ticket is as good once the move is finished.
+    mgr.sessions.get_mut(NEW).unwrap().rebind_from = None;
+    assert!(mgr.rebind_move(ELSEWHERE, NEW, "hndl", None).is_ok());
+}
+
+#[test]
+fn a_rebind_waits_while_a_payment_is_in_flight_at_either_address() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+
+    // A payment for the session the ticket names: it will put the record
+    // back if its gate does not open, and must find it where it left it.
+    let changed = mgr.mark_provisional(OLD).expect("a record stands there");
+    assert_eq!(Some(changed), mgr.instance_of(OLD));
+    assert_eq!(
+        mgr.rebind_move(OLD, NEW, "hndl", None).unwrap_err(),
+        RebindRefusal::TryLater
+    );
+    mgr.payment_settled(OLD);
+
+    // A payment for the address the session would move to: its rollback
+    // must not take the moved record with it.
+    mgr.create_session(NEW, 7_000, "bytes", 3600);
+    mgr.mark_provisional(NEW);
+    assert_eq!(
+        mgr.rebind_move(OLD, NEW, "hndl", None).unwrap_err(),
+        RebindRefusal::TryLater
+    );
+    mgr.payment_settled(NEW);
+
+    assert!(mgr.rebind_move(OLD, NEW, "hndl", None).is_ok());
+}
+
+#[test]
+fn a_payment_in_flight_is_not_written_to_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut mgr = SessionManager::new();
+    mgr.create_session(OLD, 1_000, "bytes", 3600);
+    mgr.mark_provisional(OLD);
+    assert!(!persisted(mgr.get_session(OLD).unwrap()).contains("provisional"));
+
+    mgr.save_now(dir.path()).unwrap();
+    let loaded = SessionManager::load_from_disk(dir.path());
+    assert!(
+        !loaded.get_session(OLD).unwrap().provisional,
+        "a payment left undecided by a crash is the journal's to reconcile, and holds no address"
+    );
+}
+
+#[test]
+fn a_payment_rolls_back_only_the_record_it_changed() {
+    let mut mgr = SessionManager::new();
+    // Nothing stood there: that is the record "none".
+    assert!(mgr.rollback_session(OLD, None, None));
+
+    mgr.create_session(OLD, 1_000, "bytes", 3600);
+    let changed = mgr.instance_of(OLD).unwrap();
+    // Another session took the place meanwhile. Nothing of it is undone,
+    // whether the payment had a record to put back or none.
+    mgr.create_session(OLD, 7_000, "bytes", 3600);
+    assert!(
+        !mgr.rollback_session(OLD, Some(changed), None),
+        "the record the payment changed no longer stands there"
+    );
+    let standing = mgr.get_session(OLD).unwrap().clone();
+    assert!(!mgr.rollback_session(OLD, Some(changed), Some(standing.clone())));
+    assert_eq!(mgr.get_session(OLD).unwrap().allotment, 7_000);
+
+    // Its own record is put back as it was.
+    let own = mgr.instance_of(OLD).unwrap();
+    mgr.add_allotment(OLD, "bytes", 500, 3600, None);
+    assert_eq!(mgr.get_session(OLD).unwrap().allotment, 7_500);
+    assert!(mgr.rollback_session(OLD, Some(own), Some(standing)));
+    assert_eq!(mgr.get_session(OLD).unwrap().allotment, 7_000);
+    // And removed, when nothing stood before it.
+    assert!(mgr.rollback_session(OLD, Some(own), None));
+    assert!(mgr.get_session(OLD).is_none());
 }

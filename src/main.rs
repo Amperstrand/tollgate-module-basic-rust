@@ -181,7 +181,8 @@ async fn apply_reconciled_grant(
                 // advance — debounced save returns Ok without writing (Codex
                 // P1 on #43).
                 if let Err(e) = sessions.save_now(cfg_dir) {
-                    sessions.rollback_session(&entry.mac, prior);
+                    let changed = sessions.instance_of(&entry.mac);
+                    sessions.rollback_session(&entry.mac, changed, prior);
                     tracing::error!(mac = %entry.mac, error = %e, "CRITICAL: reconciled session not durable — rolled back, leaving payment undecided for retry");
                     return;
                 }
@@ -221,16 +222,22 @@ async fn apply_reconciled_grant(
                 .await
                 .grant_address(&entry.mac, &entry.id)
                 .unwrap_or_else(|| entry.mac.clone());
-            if let Err(e) = state.portal.grant_access(&gate_mac).await {
-                // A failed gate (re-)open must NOT terminalize: the paid
-                // customer would stay blocked with recovery closed. Return
-                // undecided — the durable grant id makes the next pass safe
-                // (session preserved, only the gate retried). This is the
-                // reconcile-path half of the gate-pending family (#64) and
-                // the live path's own contract (gate failure → re-mark,
-                // never settle).
-                tracing::warn!(mac = %entry.mac, error = %e, "gate open after payment reconcile failed — staying undecided for retry");
-                return;
+            // An attachment whose move is not finished is delivered by the
+            // move, once its metering baseline is on disk: nothing is
+            // opened for it here.
+            let pending = state.sessions.lock().await.gate_is_pending(&gate_mac);
+            if !pending {
+                if let Err(e) = state.portal.grant_access(&gate_mac).await {
+                    // A failed gate (re-)open must NOT terminalize: the paid
+                    // customer would stay blocked with recovery closed. Return
+                    // undecided — the durable grant id makes the next pass safe
+                    // (session preserved, only the gate retried). This is the
+                    // reconcile-path half of the gate-pending family (#64) and
+                    // the live path's own contract (gate failure → re-mark,
+                    // never settle).
+                    tracing::warn!(mac = %entry.mac, error = %e, "gate open after payment reconcile failed — staying undecided for retry");
+                    return;
+                }
             }
             if !entry.gate_opened {
                 // Durably record DELIVERY (Codex P1 on #68, round 15):
@@ -264,14 +271,19 @@ async fn apply_reconciled_grant(
             match sessions.save_now(cfg_dir) {
                 Ok(()) => {}
                 Err(e) => {
-                    sessions.rollback_session(&entry.mac, prior);
+                    let changed = sessions.instance_of(&entry.mac);
+                    sessions.rollback_session(&entry.mac, changed, prior);
                     tracing::warn!(mac = %entry.mac, error = %e, "undelivered-grant recreation not durable; retrying next pass");
                     return;
                 }
             }
-            if let Err(e) = state.portal.grant_access(&entry.mac).await {
-                tracing::warn!(mac = %entry.mac, error = %e, "gate open for the recreated grant failed; retrying next pass");
-                return;
+            // An attachment whose move is not finished is delivered by the
+            // move: nothing is opened for it here.
+            if !sessions.gate_is_pending(&entry.mac) {
+                if let Err(e) = state.portal.grant_access(&entry.mac).await {
+                    tracing::warn!(mac = %entry.mac, error = %e, "gate open for the recreated grant failed; retrying next pass");
+                    return;
+                }
             }
             let _ = payment_journal::append_entry(
                 cfg_dir,
@@ -1584,5 +1596,58 @@ mod tests {
             folded["cashu-b"].phase,
             payment_journal::PaymentPhase::ReconcileSpent { .. }
         ));
+    }
+
+    /// The move of the session a payment's grant rides may not be finished
+    /// when the payment is reconciled. The attachment is delivered by the
+    /// move, once its metering baseline is on disk: reconciliation opens
+    /// nothing for it, or the attachment would take traffic before its
+    /// baseline was read, and that traffic would be nobody's.
+    #[tokio::test]
+    async fn reconciliation_opens_nothing_while_the_move_of_the_grants_session_is_unfinished() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let mut sessions = session::SessionManager::new();
+        sessions.create_session(MOVED_TO, 5 * 1000, "bytes", 3600);
+        let moved = sessions.sessions.get_mut(MOVED_TO).unwrap();
+        moved.applied_grants.insert("moved-grant-test".to_string());
+        moved.last_grant_id = Some("moved-grant-test".to_string());
+        moved.rebind_from = Some("aa:bb:cc:dd:ee:ff".to_string());
+        let (state, portal) = test_state_with_sessions(&dir, None, sessions);
+        let entry = undecided_entry(
+            "moved-grant-test",
+            payment_journal::PaymentPhase::TimeoutUnknown,
+        );
+        let pending = std::sync::Mutex::new(std::collections::HashSet::new());
+
+        apply_reconciled_grant(&state, &dir, &entry, 5, &pending).await;
+
+        assert!(
+            portal.granted_at.lock().unwrap().is_empty(),
+            "the gate is the move's to open"
+        );
+        assert_eq!(
+            state
+                .sessions
+                .lock()
+                .await
+                .get_session(MOVED_TO)
+                .unwrap()
+                .rebind_from
+                .as_deref(),
+            Some("aa:bb:cc:dd:ee:ff"),
+            "and the move is still there for recovery to finish"
+        );
+        assert_eq!(
+            state
+                .sessions
+                .lock()
+                .await
+                .get_session(MOVED_TO)
+                .unwrap()
+                .allotment,
+            5 * 1000,
+            "the payment is not delivered a second time"
+        );
     }
 }
