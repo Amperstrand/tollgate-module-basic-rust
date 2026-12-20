@@ -76,6 +76,16 @@ pub struct CustomerSession {
     pub ticket_handle: Option<String>,
     #[serde(skip)]
     pub ticket_expires_at: u64,
+    /// Set by a rebind when it moves the record, and cleared once the move's
+    /// gate work has been attempted to its end: the address the session
+    /// moved from. It is saved with the move, so a process that dies between
+    /// saving the move and opening the new address leaves a record that says
+    /// its gates are not known complete, and the monitor finishes the work:
+    /// the new address opened, then the old one closed. Without it, that
+    /// crash left a paid session with no gate and nothing to repair it, since
+    /// its payment had settled and no journal entry drove a recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebind_from: Option<String>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -141,7 +151,7 @@ impl SessionState {
 pub enum RebindMove {
     /// The session is already delivered to the address asked for. Nothing
     /// changed.
-    AlreadyHere(CustomerSession),
+    AlreadyHere(Box<CustomerSession>),
     /// The record moved to the new address.
     Moved(Box<MovedSession>),
 }
@@ -215,6 +225,7 @@ impl SessionManager {
             attachment_baseline: 0,
             ticket_handle: None,
             ticket_expires_at: 0,
+            rebind_from: None,
         };
         self.sessions.insert(mac.to_string(), session.clone());
         session
@@ -305,28 +316,54 @@ impl SessionManager {
         {
             return true;
         }
-        self.sessions.get(mac).is_some_and(|s| {
-            s.applied_grants.contains(grant_id) || s.last_grant_id.as_deref() == Some(grant_id)
-        })
+        self.grant_address(mac, grant_id).is_some()
     }
 
-    /// Whether a LIVE session for `mac` carries this exact grant id —
-    /// grant-level (not MAC-level): an active session from ANOTHER grant
-    /// must not make this grant look delivered (Codex P1 on #68, round
-    /// 14: a recreated sibling made the MAC active and settlement
-    /// terminalized the second undelivered quote without its allotment),
-    /// and an EXPIRED record carrying the id is not a live grant either
-    /// (round 13: it must be replaced, not trusted).
+    /// Where the access bought by `grant_id` is, if anywhere: the record at
+    /// `mac` if it carries the id, otherwise the record a rebind carried it
+    /// to. A payment remembers the address it was made from, and nothing
+    /// rewrites that when the session moves, so a lookup by that address
+    /// alone stops finding the grant the moment the session does move. A
+    /// settlement retried after that then delivered the same payment a
+    /// second time, at the old address.
+    ///
+    /// The id is matched exactly: an active session bought by ANOTHER
+    /// payment, at this address or any other, does not make this one look
+    /// delivered.
+    pub fn grant_address(&self, mac: &str, grant_id: &str) -> Option<String> {
+        let carries = |session: &CustomerSession| {
+            session.applied_grants.contains(grant_id)
+                || session.last_grant_id.as_deref() == Some(grant_id)
+        };
+        if self.sessions.get(mac).is_some_and(carries) {
+            return Some(mac.to_string());
+        }
+        self.sessions
+            .iter()
+            .find(|(_, session)| carries(session))
+            .map(|(address, _)| address.clone())
+    }
+
+    /// Whether a LIVE session carries this exact grant id: the one at `mac`,
+    /// or the one a rebind carried it to. Grant-level, not MAC-level
+    /// (Codex P1 on #68, round 14): an active session bought by ANOTHER
+    /// payment must not make this grant look delivered — a recreated
+    /// sibling made the MAC active and settlement terminalized the second
+    /// undelivered quote without its allotment — and an EXPIRED record
+    /// carrying the id is not a live grant either (round 13: it must be
+    /// replaced, not trusted).
     pub fn has_live_grant(&self, mac: &str, grant_id: &str) -> bool {
-        self.sessions.get(mac).is_some_and(|s| {
-            s.applied_grants.contains(grant_id) && {
+        // The record `grant_address` found carries the id: that is how it
+        // was found.
+        self.grant_address(mac, grant_id)
+            .and_then(|address| self.sessions.get(&address))
+            .is_some_and(|session| {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                s.expiry > now && s.used < s.allotment
-            }
-        })
+                session.expiry > now && session.used < session.allotment
+            })
     }
 
     /// Retire a session's grant ids into the tombstone set — called when
@@ -373,6 +410,7 @@ impl SessionManager {
             attachment_baseline: 0,
             ticket_handle: None,
             ticket_expires_at: 0,
+            rebind_from: None,
         };
         self.retire_grants(&session);
     }
@@ -602,11 +640,12 @@ impl SessionManager {
             return Err(RebindRefusal::Unknown);
         }
         if previous == new_mac {
-            return Ok(RebindMove::AlreadyHere(session));
+            return Ok(RebindMove::AlreadyHere(Box::new(session)));
         }
 
         let mut moved = session.clone();
         moved.mac = new_mac.to_string();
+        moved.rebind_from = Some(previous.to_string());
         if moved.metric == "bytes" {
             let recorded = session.used.saturating_sub(session.carried);
             let live = live_reading
@@ -644,18 +683,30 @@ impl SessionManager {
         before: CustomerSession,
         displaced: Option<CustomerSession>,
     ) {
-        // Only the moved record is taken away: a session bought at the new
-        // address while the gate was being opened is not the rebind's to undo.
-        let is_the_moved_record = self
+        // The new address is the rebind's to undo only while it still holds
+        // the record the rebind put there. A session bought at that address
+        // while the gate was being opened is not: it replaced the moved
+        // record, so neither may it be removed, nor the record the move
+        // displaced be put back over it.
+        let still_holds_the_moved_record = self
             .sessions
             .get(new_mac)
             .is_some_and(|s| s.ticket_handle == before.ticket_handle);
-        if is_the_moved_record {
+        if still_holds_the_moved_record {
             self.sessions.remove(new_mac);
+            if let Some(displaced) = displaced {
+                self.sessions.insert(new_mac.to_string(), displaced);
+            }
         }
         self.sessions.insert(before.mac.clone(), before);
-        if let Some(displaced) = displaced {
-            self.sessions.insert(new_mac.to_string(), displaced);
+    }
+
+    /// The gate work of the move that brought the session to `mac` has been
+    /// attempted to its end. Until then the record says otherwise, and the
+    /// monitor finishes the work.
+    pub fn rebind_gates_attempted(&mut self, mac: &str) {
+        if let Some(session) = self.sessions.get_mut(mac) {
+            session.rebind_from = None;
         }
     }
 

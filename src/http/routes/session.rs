@@ -348,6 +348,19 @@ async fn rebind_session(
         }
     }
 
+    // The move's gate work has been attempted to its end, successes and
+    // reported failures alike: the record stops saying otherwise. Saved by
+    // the monitor's next flush rather than now, so a rebind costs one flash
+    // write; a crash before it merely has the monitor repeat an open and a
+    // close that were already done.
+    {
+        let mut sessions = sessions.lock().await;
+        sessions.rebind_gates_attempted(mac);
+        if let Err(error) = sessions.save_to_disk(config_dir) {
+            tracing::warn!(mac, error = %error, "session rebind: could not mark the move's gate work as done");
+        }
+    }
+
     let usage = format!("{}/{}", moved.moved.used, moved.moved.allotment);
     tracing::info!(mac, previous, usage, "Session rebind completed");
     answer(
@@ -992,11 +1005,24 @@ mod tests {
             "asked, measured, opened, and only then closed"
         );
 
-        // The record on disk says what the record in memory says.
+        // The move's gate work is done, and the record no longer says
+        // otherwise, in memory and in the file.
+        assert_eq!(moved.rebind_from, None);
+        {
+            let sessions = rig.sessions.lock().await;
+            sessions
+                .flush_if_dirty(rig.dir.path())
+                .expect("the route leaves the cleared note to this flush");
+        }
         let on_disk = SessionManager::load_from_disk(rig.dir.path());
         assert!(on_disk.get_session(NEW_MAC).is_some());
         assert!(on_disk.get_session(CLIENT_MAC).is_none());
         assert_eq!(on_disk.get_session(NEW_MAC).unwrap().used, 400);
+        assert_eq!(
+            on_disk.get_session(NEW_MAC).unwrap().rebind_from,
+            None,
+            "so that a crash from here on does not have the monitor repeat the gate work"
+        );
     }
 
     #[tokio::test]
@@ -1115,6 +1141,10 @@ mod tests {
         );
         let back = rig.session_at(CLIENT_MAC).await.expect("back where it was");
         assert_eq!(back.used, 400);
+        assert_eq!(
+            back.rebind_from, None,
+            "it is the record that stood, not a moved one"
+        );
         assert!(rig.session_at(NEW_MAC).await.is_none());
         assert!(
             !rig.calls().iter().any(|call| call.starts_with("revoke")),

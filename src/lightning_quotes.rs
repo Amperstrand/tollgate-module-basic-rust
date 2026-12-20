@@ -413,8 +413,16 @@ pub async fn settle_quote(
         }
     }
 
-    if let Err(e) = portal.grant_access(&record.mac).await {
-        tracing::warn!(mac = %record.mac, error = %e, "gate open failed for paid lightning quote; retrying next tick");
+    // The gate is opened where the grant's session is delivered. A rebind
+    // may have carried it away from the address the quote was paid from;
+    // opening it there would be an open gate with no session behind it.
+    let gate_mac = sessions
+        .lock()
+        .await
+        .grant_address(&record.mac, &grant_id)
+        .unwrap_or_else(|| record.mac.clone());
+    if let Err(e) = portal.grant_access(&gate_mac).await {
+        tracing::warn!(mac = %gate_mac, error = %e, "gate open failed for paid lightning quote; retrying next tick");
         return SettleOutcome::GrantFailed;
     }
 
@@ -619,6 +627,68 @@ mod tests {
             vec!["aa:bb:cc:dd:ee:ff".to_string()]
         );
         assert!(sessions.lock().await.is_active("aa:bb:cc:dd:ee:ff"));
+        assert!(store.get("q1").await.unwrap().session_granted);
+    }
+
+    /// A quote paid from one address, whose session a rebind carried to
+    /// another before the settlement was retried: the payment is found
+    /// where its session is. It is not added a second time, and the gate
+    /// opens there, not at the address the quote was paid from.
+    #[tokio::test]
+    async fn settle_finds_the_grant_where_a_rebind_carried_its_session() {
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(QuoteStore::load(dir.path()));
+        let paid_from = record("q1", true).mac;
+        let moved_to = "02:11:22:33:44:66".to_string();
+        let mut paid = record("q1", true);
+        paid.allotment = 1_000;
+        paid.metric = "bytes".to_string();
+        store.upsert(paid.clone()).await.unwrap();
+
+        let wallet =
+            crate::wallet::wallet::TollWallet::new([0u8; 64], vec![], dir.path().to_path_buf());
+        // The session the quote bought, applied durably under its id, and
+        // moved before the settlement was retried.
+        let mut sessions = SessionManager::new();
+        sessions.create_session(&paid_from, 1_000, "bytes", 3600);
+        let bought = sessions.sessions.get_mut(&paid_from).unwrap();
+        bought.applied_grants.insert("ln:q1".to_string());
+        bought.last_grant_id = Some("ln:q1".to_string());
+        bought.ticket_handle = Some("hndl".to_string());
+        sessions
+            .rebind_move(&paid_from, &moved_to, "hndl", None)
+            .expect("the record moves");
+        let sessions = Mutex::new(sessions);
+        let portal = FakePortal {
+            grant_fails: false,
+            granted: std::sync::Mutex::new(vec![]),
+        };
+        let config = Config::default();
+
+        let outcome = settle_quote(
+            store.clone(),
+            &wallet,
+            &sessions,
+            &portal,
+            &config,
+            cfg_dir.path(),
+            store.get("q1").await.unwrap(),
+        )
+        .await;
+
+        assert_eq!(outcome, SettleOutcome::Granted { allotment: 1_000 });
+        assert_eq!(*portal.granted.lock().unwrap(), vec![moved_to.clone()]);
+        let sessions = sessions.lock().await;
+        assert!(
+            sessions.get_session(&paid_from).is_none(),
+            "nothing is created at the address the quote was paid from"
+        );
+        assert_eq!(
+            sessions.get_session(&moved_to).unwrap().allotment,
+            1_000,
+            "the payment is not added a second time"
+        );
         assert!(store.get("q1").await.unwrap().session_granted);
     }
 

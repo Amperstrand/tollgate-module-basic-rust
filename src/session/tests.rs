@@ -348,6 +348,7 @@ fn cleanup_expired_records_history_for_session_state() {
             attachment_baseline: 0,
             ticket_handle: None,
             ticket_expires_at: 0,
+            rebind_from: None,
         },
     );
     assert_eq!(mgr.cleanup_expired(), 1);
@@ -929,5 +930,116 @@ fn a_record_at_the_new_address_gives_way_without_losing_its_grant_ids() {
     assert!(
         mgr.has_grant(NEW, "ln:old"),
         "they retire, so a late reconciliation cannot grant them again"
+    );
+}
+
+#[test]
+fn a_rollback_leaves_a_session_bought_over_the_moved_record_alone() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    mgr.create_session(NEW, 50, "bytes", 3600);
+    let RebindMove::Moved(moved) = mgr
+        .rebind_move(OLD, NEW, "hndl", None)
+        .expect("the record moves")
+    else {
+        panic!("a record stood at the new address, so it moved")
+    };
+    assert!(
+        moved.displaced.is_some(),
+        "the case needs a record that gave way"
+    );
+
+    // The gate is opened with the session lock released: a purchase lands
+    // at the new address meanwhile, and replaces the moved record there.
+    mgr.create_session(NEW, 7_000, "bytes", 3600);
+    let purchase = mgr.get_session(NEW).unwrap().clone();
+    assert_eq!(purchase.allotment, 7_000);
+
+    mgr.rebind_roll_back(NEW, moved.before, moved.displaced);
+
+    assert_eq!(
+        persisted(mgr.get_session(NEW).unwrap()),
+        persisted(&purchase),
+        "a purchase is neither removed nor overwritten by the record the move displaced"
+    );
+    let back = mgr
+        .get_session(OLD)
+        .expect("the session is back where it stood");
+    assert_eq!(back.allotment, 1_000);
+    assert_eq!(
+        back.rebind_from, None,
+        "and carries no note of a move to finish"
+    );
+    assert_eq!(mgr.sessions.len(), 2);
+}
+
+#[test]
+fn a_grant_is_found_where_its_session_is() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    let session = mgr.sessions.get_mut(OLD).unwrap();
+    session.applied_grants.insert("ln:paid".to_string());
+    session.last_grant_id = Some("ln:paid".to_string());
+    let moved = moved_of(
+        mgr.rebind_move(OLD, NEW, "hndl", None)
+            .expect("the record moves"),
+    );
+    assert!(
+        moved.applied_grants.contains("ln:paid"),
+        "the payment's id travels with the record"
+    );
+
+    // The payment was made from OLD. Its session is at NEW now, and a
+    // lookup from where the payment was made still finds the grant: a
+    // settlement retried after the move does not deliver it a second time.
+    assert!(mgr.has_grant(OLD, "ln:paid"));
+    assert!(mgr.has_live_grant(OLD, "ln:paid"));
+    assert_eq!(mgr.grant_address(OLD, "ln:paid").as_deref(), Some(NEW));
+
+    // Matched exactly: another payment, delivered or not, is not this one.
+    assert_eq!(mgr.grant_address(OLD, "ln:other"), None);
+    assert!(!mgr.has_grant(OLD, "ln:other"));
+
+    // A session someone buys at OLD in the meantime changes neither answer.
+    mgr.create_session(OLD, 50, "bytes", 3600);
+    assert_eq!(mgr.grant_address(OLD, "ln:paid").as_deref(), Some(NEW));
+    assert!(!mgr.has_grant(OLD, "ln:other"));
+
+    // Spent is no longer live, and is still delivered.
+    mgr.update_usage(NEW, 1_000);
+    assert!(!mgr.has_live_grant(OLD, "ln:paid"));
+    assert!(mgr.has_grant(OLD, "ln:paid"));
+}
+
+#[test]
+fn a_move_is_recorded_as_gate_work_not_yet_done() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    let moved = moved_of(
+        mgr.rebind_move(OLD, NEW, "hndl", None)
+            .expect("the record moves"),
+    );
+
+    assert_eq!(moved.rebind_from.as_deref(), Some(OLD));
+    let on_disk = persisted(&moved);
+    assert!(
+        on_disk.contains("\"rebind_from\":"),
+        "saved with the move, so a crash before the gate is opened leaves a record that says so: {on_disk}"
+    );
+
+    mgr.rebind_gates_attempted(NEW);
+    let after = mgr.get_session(NEW).unwrap();
+    assert_eq!(after.rebind_from, None);
+    let on_disk = persisted(after);
+    assert!(
+        !on_disk.contains("rebind_from"),
+        "and nothing of it stays in the file: {on_disk}"
+    );
+
+    mgr.create_session(OLD, 10, "bytes", 3600);
+    let unmoved = persisted(mgr.get_session(OLD).unwrap());
+    assert!(
+        !unmoved.contains("rebind_from"),
+        "a session that never moved says nothing of it: {unmoved}"
     );
 }

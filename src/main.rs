@@ -211,7 +211,17 @@ async fn apply_reconciled_grant(
             .await
             .has_live_grant(&entry.mac, &entry.id);
         if this_grant_live || grant_applied_durable {
-            if let Err(e) = state.portal.grant_access(&entry.mac).await {
+            // The gate is opened where the grant's session is delivered. A
+            // rebind may have carried it away from the address the payment
+            // was made from; opening it there would be an open gate with no
+            // session behind it.
+            let gate_mac = state
+                .sessions
+                .lock()
+                .await
+                .grant_address(&entry.mac, &entry.id)
+                .unwrap_or_else(|| entry.mac.clone());
+            if let Err(e) = state.portal.grant_access(&gate_mac).await {
                 // A failed gate (re-)open must NOT terminalize: the paid
                 // customer would stay blocked with recovery closed. Return
                 // undecided — the durable grant id makes the next pass safe
@@ -786,6 +796,8 @@ mod tests {
     struct FakePortal {
         grants: std::sync::Mutex<u32>,
         grant_fails: std::sync::atomic::AtomicBool,
+        /// The address of each gate the pass opened, in order.
+        granted_at: std::sync::Mutex<Vec<String>>,
     }
 
     impl FakePortal {
@@ -793,6 +805,7 @@ mod tests {
             Self {
                 grants: std::sync::Mutex::new(0),
                 grant_fails: std::sync::atomic::AtomicBool::new(false),
+                granted_at: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
@@ -801,7 +814,7 @@ mod tests {
     impl portal::CaptivePortal for FakePortal {
         async fn grant_access(
             &self,
-            _mac: &str,
+            mac: &str,
         ) -> Result<(), tollgate_module_basic_rust::error::AppError> {
             if self.grant_fails.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(tollgate_module_basic_rust::error::AppError::Internal(
@@ -809,6 +822,7 @@ mod tests {
                 ));
             }
             *self.grants.lock().unwrap() += 1;
+            self.granted_at.lock().unwrap().push(mac.to_string());
             Ok(())
         }
         async fn revoke_access(
@@ -877,6 +891,49 @@ mod tests {
             phase,
             gate_opened: false,
         }
+    }
+
+    const MOVED_TO: &str = "02:11:22:33:44:66";
+
+    /// A payment undecided at a crash is reconciled against the session
+    /// that carries its id, wherever a rebind has by then carried that
+    /// session. Looked up only at the address the payment was made from,
+    /// the grant was not found: the pass delivered the payment a second
+    /// time, as a new session at that address, and opened a gate there
+    /// with the original session standing elsewhere.
+    #[tokio::test]
+    async fn reconciliation_finds_a_grant_where_a_rebind_carried_its_session() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let mut sessions = session::SessionManager::new();
+        sessions.create_session(MOVED_TO, 5 * 1000, "bytes", 3600);
+        let bought = sessions.sessions.get_mut(MOVED_TO).unwrap();
+        bought.applied_grants.insert("moved-grant-test".to_string());
+        bought.last_grant_id = Some("moved-grant-test".to_string());
+        let (state, portal) = test_state_with_sessions(&dir, None, sessions);
+        let entry = undecided_entry(
+            "moved-grant-test",
+            payment_journal::PaymentPhase::TimeoutUnknown,
+        );
+        let pending = std::sync::Mutex::new(std::collections::HashSet::new());
+
+        apply_reconciled_grant(&state, &dir, &entry, 5, &pending).await;
+
+        assert_eq!(
+            *portal.granted_at.lock().unwrap(),
+            vec![MOVED_TO.to_string()],
+            "opened where the session is, once"
+        );
+        let sessions = state.sessions.lock().await;
+        assert!(
+            sessions.get_session("aa:bb:cc:dd:ee:ff").is_none(),
+            "and nothing is created at the address the payment was made from"
+        );
+        assert_eq!(
+            sessions.get_session(MOVED_TO).unwrap().allotment,
+            5 * 1000,
+            "the payment is not delivered a second time"
+        );
     }
 
     /// Codex P1 on #43 (thread 4141963797): when boot's `ensure_mint`

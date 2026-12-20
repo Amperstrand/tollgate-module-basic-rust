@@ -59,6 +59,9 @@ struct SessionSnapshot {
     granted_at: u64,
     carried: u64,
     attachment_baseline: u64,
+    /// Where a rebind moved the session from and has not finished the gate
+    /// work of, if anywhere.
+    rebind_from: Option<String>,
 }
 
 async fn run_tick(sessions: &Arc<Mutex<SessionManager>>, portal: &Arc<dyn CaptivePortal>) {
@@ -76,12 +79,48 @@ async fn run_tick(sessions: &Arc<Mutex<SessionManager>>, portal: &Arc<dyn Captiv
                 granted_at: s.granted_at,
                 carried: s.carried,
                 attachment_baseline: s.attachment_baseline,
+                rebind_from: s.rebind_from.clone(),
             })
             .collect()
     };
 
     let mut updates: Vec<(String, u64)> = Vec::new();
     let mut to_revoke: Vec<String> = Vec::new();
+
+    // The gate work of a rebind that no process got to the end of: the
+    // record says where the session moved from. A process that dies between
+    // saving a move and opening the new address leaves a paid session with
+    // no gate, and nothing else repairs that, since the payment had settled.
+    // Finish it, make before break, on as many ticks as the gate takes.
+    let interrupted: Vec<(String, String)> = snapshots
+        .iter()
+        .filter_map(|snap| {
+            let from = snap.rebind_from.as_deref()?;
+            Some((snap.mac.clone(), from.to_string()))
+        })
+        .collect();
+    let mut finished: Vec<String> = Vec::new();
+    for (mac, from) in &interrupted {
+        if let Err(e) = portal.grant_access(mac).await {
+            tracing::warn!(
+                mac = %mac,
+                error = %e,
+                "finishing an interrupted rebind: could not open the new address, retrying next tick"
+            );
+            continue;
+        }
+        if from != mac {
+            if let Err(e) = portal.revoke_access(from).await {
+                tracing::error!(
+                    mac = %mac,
+                    previous = %from,
+                    error = %e,
+                    "finishing an interrupted rebind: the session is open at its new address, but could NOT confirm the previous one is closed"
+                );
+            }
+        }
+        finished.push(mac.clone());
+    }
 
     for snap in &snapshots {
         if snap.metric == "bytes" {
@@ -117,6 +156,9 @@ async fn run_tick(sessions: &Arc<Mutex<SessionManager>>, portal: &Arc<dyn Captiv
 
     {
         let mut mgr = sessions.lock().await;
+        for mac in &finished {
+            mgr.rebind_gates_attempted(mac);
+        }
         for (mac, used) in &updates {
             mgr.update_usage(mac, *used);
         }
@@ -124,7 +166,7 @@ async fn run_tick(sessions: &Arc<Mutex<SessionManager>>, portal: &Arc<dyn Captiv
             mgr.revoke_session(mac);
         }
         mgr.cleanup_expired();
-        if !updates.is_empty() || !to_revoke.is_empty() {
+        if !updates.is_empty() || !to_revoke.is_empty() || !finished.is_empty() {
             if let Err(e) = mgr.save_to_disk(&crate::config::config_dir()) {
                 tracing::warn!(error = %e, "failed to persist session updates to disk");
             }
@@ -153,6 +195,9 @@ mod tests {
         revoked: StdMutex<Vec<String>>,
         granted: StdMutex<Vec<String>>,
         fail_poll: StdMutex<bool>,
+        fail_grant: StdMutex<bool>,
+        /// What the gate was asked, in order.
+        calls: StdMutex<Vec<String>>,
     }
 
     impl MockPortal {
@@ -162,6 +207,8 @@ mod tests {
                 revoked: StdMutex::new(Vec::new()),
                 granted: StdMutex::new(Vec::new()),
                 fail_poll: StdMutex::new(false),
+                fail_grant: StdMutex::new(false),
+                calls: StdMutex::new(Vec::new()),
             }
         }
 
@@ -180,21 +227,35 @@ mod tests {
             self.revoked.lock().unwrap().iter().any(|m| m == mac)
         }
 
-        #[allow(dead_code)]
         fn was_granted(&self, mac: &str) -> bool {
             self.granted.lock().unwrap().iter().any(|m| m == mac)
+        }
+
+        fn set_fail_grant(&self, fail: bool) {
+            *self.fail_grant.lock().unwrap() = fail;
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
         }
     }
 
     #[async_trait]
     impl CaptivePortal for MockPortal {
         async fn grant_access(&self, mac: &str) -> Result<(), crate::error::AppError> {
+            if *self.fail_grant.lock().unwrap() {
+                return Err(crate::error::AppError::Internal(
+                    "mock grant failure".to_string(),
+                ));
+            }
             self.granted.lock().unwrap().push(mac.to_string());
+            self.calls.lock().unwrap().push(format!("grant {mac}"));
             Ok(())
         }
 
         async fn revoke_access(&self, mac: &str) -> Result<(), crate::error::AppError> {
             self.revoked.lock().unwrap().push(mac.to_string());
+            self.calls.lock().unwrap().push(format!("revoke {mac}"));
             Ok(())
         }
 
@@ -423,6 +484,101 @@ mod tests {
                 .unwrap()
                 .used,
             400
+        );
+    }
+    const MOVED_TO: &str = "02:11:22:33:44:66";
+    const MOVED_FROM: &str = "02:11:22:33:44:55";
+
+    /// What a crash between a rebind's save and its gate work leaves on
+    /// disk: the move, saved, with no process left to finish it. Built the
+    /// way the route builds it and read back the way a boot reads it.
+    async fn interrupted_rebind() -> Arc<Mutex<SessionManager>> {
+        let mut before = SessionManager::new();
+        before.create_session(MOVED_FROM, 1_000_000, "bytes", 3600);
+        before.update_usage(MOVED_FROM, 400);
+        let session = before.sessions.get_mut(MOVED_FROM).unwrap();
+        session.ticket_handle = Some("hndl".to_string());
+        let dir = tempfile::tempdir().unwrap();
+        before
+            .rebind_move(MOVED_FROM, MOVED_TO, "hndl", None)
+            .expect("the record moves");
+        before.save_now(dir.path()).unwrap();
+        Arc::new(Mutex::new(SessionManager::load_from_disk(dir.path())))
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_rebind_is_finished_on_the_next_tick() {
+        let mock = Arc::new(MockPortal::new());
+        let sessions = interrupted_rebind().await;
+        assert_eq!(
+            sessions
+                .lock()
+                .await
+                .get_session(MOVED_TO)
+                .unwrap()
+                .rebind_from
+                .as_deref(),
+            Some(MOVED_FROM),
+            "the saved move says its gate work is not done"
+        );
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        run_tick(&sessions, &portal).await;
+
+        assert_eq!(
+            mock.calls(),
+            [format!("grant {MOVED_TO}"), format!("revoke {MOVED_FROM}")],
+            "the new address is opened, and only then is the old one closed"
+        );
+        assert_eq!(
+            sessions
+                .lock()
+                .await
+                .get_session(MOVED_TO)
+                .unwrap()
+                .rebind_from,
+            None,
+            "and the record stops saying the work is pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_rebind_waits_for_the_gate_before_closing_the_old_address() {
+        let mock = Arc::new(MockPortal::new());
+        let sessions = interrupted_rebind().await;
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        // The gate is taking nobody, as right after a boot.
+        mock.set_fail_grant(true);
+        run_tick(&sessions, &portal).await;
+        assert!(
+            !mock.was_revoked(MOVED_FROM),
+            "make before break: the old address stays open while the new one cannot be"
+        );
+        assert_eq!(
+            sessions
+                .lock()
+                .await
+                .get_session(MOVED_TO)
+                .unwrap()
+                .rebind_from
+                .as_deref(),
+            Some(MOVED_FROM),
+            "and the work stays pending"
+        );
+
+        mock.set_fail_grant(false);
+        run_tick(&sessions, &portal).await;
+        assert!(mock.was_granted(MOVED_TO));
+        assert!(mock.was_revoked(MOVED_FROM));
+        assert_eq!(
+            sessions
+                .lock()
+                .await
+                .get_session(MOVED_TO)
+                .unwrap()
+                .rebind_from,
+            None
         );
     }
 }
