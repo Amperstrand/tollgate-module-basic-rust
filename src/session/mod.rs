@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 // Wired here in the S13 NEW-lane audit: the file existed since #54 but
@@ -19,10 +19,14 @@ pub mod ticket;
 
 const SAVE_DEBOUNCE_MS: u64 = 5000;
 
-static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+static NEXT_INSTANCE: Mutex<u64> = Mutex::new(0);
 
 fn next_instance() -> u64 {
-    NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed)
+    // Behind a lock rather than an atomic: a 64-bit atomic does not exist
+    // on every target this builds for.
+    let mut next = NEXT_INSTANCE.lock().unwrap_or_else(|p| p.into_inner());
+    *next += 1;
+    *next
 }
 
 fn epoch_ms() -> u64 {
