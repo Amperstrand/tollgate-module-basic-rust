@@ -164,8 +164,10 @@ async fn rebind_session(
         );
     };
 
-    // Held for the whole rebind, as Go holds its ticket-state lock: two
-    // rebinds presenting one ticket cannot interleave.
+    // Held from verification until the new attachment is open, so two
+    // rebinds presenting one ticket cannot interleave. Go keeps its lock
+    // through the final gate command too; this releases it first, since
+    // nothing after the open reads or writes ticket state.
     let mut tickets = tickets.lock().await;
 
     let verified = match tickets.verify(&ticket) {
