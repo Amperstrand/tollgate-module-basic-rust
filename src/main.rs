@@ -636,7 +636,8 @@ async fn main() {
     let upstream_handle = if state.config.reseller_mode {
         tracing::info!("reseller_mode enabled — starting upstream WiFi manager");
         let upstream_config = wireless::UpstreamWifiConfig::default();
-        let mut mgr = wireless::UpstreamManager::new(upstream_config);
+        let mut mgr = wireless::UpstreamManager::new(upstream_config)
+            .with_probe_config(state.config.upstream_detector.clone());
         let wallet_arc = state.wallet.clone();
         Some(tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(

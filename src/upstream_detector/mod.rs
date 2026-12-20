@@ -19,8 +19,8 @@ pub struct UpstreamDetector {
 impl UpstreamDetector {
     pub fn new(config: UpstreamDetectorConfig) -> Self {
         UpstreamDetector {
+            prober: GatewayProber::with_config(&config),
             config,
-            prober: GatewayProber::new(),
             running: false,
         }
     }

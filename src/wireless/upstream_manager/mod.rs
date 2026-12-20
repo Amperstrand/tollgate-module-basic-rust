@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::connector::Connector;
 use super::scanner::Scanner;
 use super::types::{Gateway, NetworkInfo, UpstreamWifiConfig};
+use crate::config::schema::UpstreamDetectorConfig;
 use crate::reseller::upstream_session::{UpstreamPaymentResult, UpstreamSession};
 use crate::upstream_detector::gateway_prober::GatewayProber;
 use crate::wallet::TollWallet;
@@ -79,6 +80,9 @@ pub struct UpstreamManager {
     /// for signal polling — cached after the first successful resolution
     /// (`l3_device` is stable per boot).
     sta_device: Option<String>,
+    /// The upstream detector's settings, for the probe a purchase is priced
+    /// by: Go's prober is built with the operator's.
+    probe_config: Option<UpstreamDetectorConfig>,
 }
 
 impl UpstreamManager {
@@ -93,7 +97,16 @@ impl UpstreamManager {
             last_switch: None,
             sta_interface: None,
             sta_device: None,
+            probe_config: None,
         }
+    }
+
+    /// Give the manager the upstream detector's configuration, as the
+    /// operator wrote it: the probe a purchase is priced by then runs with
+    /// `probe_timeout`. Without it, Go's defaults.
+    pub fn with_probe_config(mut self, config: UpstreamDetectorConfig) -> Self {
+        self.probe_config = Some(config);
+        self
     }
 
     /// Run one tick of the management loop. Returns the action taken.
@@ -349,8 +362,14 @@ impl UpstreamManager {
             }
         };
 
-        let prober = GatewayProber::new();
-        let info = match prober.probe(&gateway_ip).await {
+        // One attempt: a failed probe is retried on the next tick, never
+        // paid as a guess. The request itself is Go's (`probe_once`), with
+        // the operator's timeout.
+        let prober = match &self.probe_config {
+            Some(config) => GatewayProber::with_config(config),
+            None => GatewayProber::new(),
+        };
+        let info = match prober.probe_once(&gateway_ip).await {
             Ok(i) => i,
             Err(e) => {
                 tracing::warn!(error = %e, gateway_ip = %gateway_ip, "cannot price upstream purchase: advertisement probe failed");
