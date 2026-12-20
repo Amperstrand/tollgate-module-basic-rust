@@ -15,6 +15,7 @@ use std::sync::Mutex;
 // was never declared, so none of its tests compiled or ran.
 #[cfg(test)]
 mod tests;
+pub mod ticket;
 
 const SAVE_DEBOUNCE_MS: u64 = 5000;
 

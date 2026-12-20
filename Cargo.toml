@@ -60,6 +60,11 @@ sha2 = "0.10"
 bech32 = "0.11"
 hmac = "0.12"
 
+# Session tickets (Go src/merchant/session_ticket.go parity): the envelope is
+# `v1.<base64url payload>.<base64url signature>`. base64 0.22 is already in
+# the tree through axum and others; this only names it directly.
+base64 = "0.22"
+
 # Error derive macro
 thiserror = "1"
 
