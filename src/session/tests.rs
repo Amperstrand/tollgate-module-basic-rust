@@ -344,6 +344,10 @@ fn cleanup_expired_records_history_for_session_state() {
             granted_at: past - 60,
             applied_grants: std::collections::HashSet::new(),
             last_grant_id: None,
+            carried: 0,
+            attachment_baseline: 0,
+            ticket_handle: None,
+            ticket_expires_at: 0,
         },
     );
     assert_eq!(mgr.cleanup_expired(), 1);
@@ -542,4 +546,91 @@ fn tombstone_deletion_fsync_failure_propagates() {
         result.is_err(),
         "the dir-fsync failure must propagate, not be swallowed: got {result:?}"
     );
+}
+
+#[test]
+fn a_record_that_never_moved_serializes_exactly_as_before() {
+    let mut mgr = SessionManager::new();
+    let session = mgr.create_session("aa:bb:cc:00:00:10", 100, "bytes", 3600);
+
+    let json = serde_json::to_string(&session).unwrap();
+    let written_before = format!(
+        r#"{{"mac":"aa:bb:cc:00:00:10","allotment":100,"used":0,"metric":"bytes","expiry":{},"granted_at":{}}}"#,
+        session.expiry, session.granted_at
+    );
+    assert_eq!(
+        json, written_before,
+        "a record that never moved is written exactly as a binary that predates the fields writes it"
+    );
+}
+
+#[test]
+fn an_old_file_without_the_new_fields_loads_unchanged() {
+    let json = r#"{"mac":"aa:bb:cc:00:00:11","allotment":100,"used":40,"metric":"bytes","expiry":9999999999,"granted_at":1}"#;
+    let session: CustomerSession = serde_json::from_str(json).unwrap();
+    assert_eq!(session.used, 40);
+    assert_eq!(
+        (
+            session.carried,
+            session.attachment_baseline,
+            session.ticket_handle.clone(),
+            session.ticket_expires_at
+        ),
+        (0, 0, None, 0)
+    );
+
+    let mut mgr = SessionManager::new();
+    mgr.sessions.insert("aa:bb:cc:00:00:11".into(), session);
+    mgr.update_usage("aa:bb:cc:00:00:11", 70);
+    assert_eq!(
+        mgr.get_session("aa:bb:cc:00:00:11").unwrap().used,
+        70,
+        "an unmoved record still reads its own counter, as it always did"
+    );
+}
+
+#[test]
+fn the_ticket_binding_is_memory_only() {
+    let mut mgr = SessionManager::new();
+    mgr.create_session("aa:bb:cc:00:00:12", 100, "bytes", 3600);
+    {
+        let session = mgr.sessions.get_mut("aa:bb:cc:00:00:12").unwrap();
+        session.ticket_handle = Some("hndl".to_string());
+        session.ticket_expires_at = 1_700_000_000;
+    }
+
+    let json = serde_json::to_string(mgr.get_session("aa:bb:cc:00:00:12").unwrap()).unwrap();
+    assert!(
+        !json.contains("ticket"),
+        "a restart invalidates tickets: {json}"
+    );
+
+    let back: CustomerSession = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.ticket_handle, None);
+    assert_eq!(back.ticket_expires_at, 0);
+}
+
+#[test]
+fn update_usage_adds_what_was_carried_and_subtracts_the_baseline() {
+    let mut mgr = SessionManager::new();
+    mgr.create_session("aa:bb:cc:00:00:13", 1_000, "bytes", 3600);
+    {
+        let session = mgr.sessions.get_mut("aa:bb:cc:00:00:13").unwrap();
+        session.carried = 500;
+        session.attachment_baseline = 100;
+    }
+
+    mgr.update_usage("aa:bb:cc:00:00:13", 100);
+    assert_eq!(mgr.get_session("aa:bb:cc:00:00:13").unwrap().used, 500);
+    mgr.update_usage("aa:bb:cc:00:00:13", 150);
+    assert_eq!(mgr.get_session("aa:bb:cc:00:00:13").unwrap().used, 550);
+    mgr.update_usage("aa:bb:cc:00:00:13", 90);
+    assert_eq!(
+        mgr.get_session("aa:bb:cc:00:00:13").unwrap().used,
+        500,
+        "a reading under the baseline is no usage of this attachment"
+    );
+
+    mgr.update_usage("aa:bb:cc:00:00:ff", 10);
+    assert!(mgr.get_session("aa:bb:cc:00:00:ff").is_none());
 }

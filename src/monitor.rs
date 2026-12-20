@@ -57,6 +57,8 @@ struct SessionSnapshot {
     metric: String,
     allotment: u64,
     granted_at: u64,
+    carried: u64,
+    attachment_baseline: u64,
 }
 
 async fn run_tick(sessions: &Arc<Mutex<SessionManager>>, portal: &Arc<dyn CaptivePortal>) {
@@ -72,6 +74,8 @@ async fn run_tick(sessions: &Arc<Mutex<SessionManager>>, portal: &Arc<dyn Captiv
                 metric: s.metric.clone(),
                 allotment: s.allotment,
                 granted_at: s.granted_at,
+                carried: s.carried,
+                attachment_baseline: s.attachment_baseline,
             })
             .collect()
     };
@@ -81,19 +85,25 @@ async fn run_tick(sessions: &Arc<Mutex<SessionManager>>, portal: &Arc<dyn Captiv
 
     for snap in &snapshots {
         if snap.metric == "bytes" {
-            let usage = match portal.poll_usage(&snap.mac).await {
+            let reading = match portal.poll_usage(&snap.mac).await {
                 Ok((used, _total)) => used,
                 Err(e) => {
+                    // An unreadable meter is no reading, not a reading of
+                    // zero. Writing zero handed back everything the customer
+                    // had consumed, and it is the normal state of an address
+                    // a device has just rotated away from: the record must
+                    // keep the last good reading for the rebind to carry.
                     tracing::debug!(
                         mac = %snap.mac,
                         error = %e,
-                        "portal.poll_usage failed, treating as zero"
+                        "portal.poll_usage failed, keeping the last reading"
                     );
-                    0
+                    continue;
                 }
             };
-            updates.push((snap.mac.clone(), usage));
-            if usage >= snap.allotment {
+            let used = snap.carried + reading.saturating_sub(snap.attachment_baseline);
+            updates.push((snap.mac.clone(), reading));
+            if used >= snap.allotment {
                 to_revoke.push(snap.mac.clone());
             }
         } else if is_time_metric(&snap.metric) {
@@ -302,5 +312,117 @@ mod tests {
         }
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_meter_keeps_the_last_reading() {
+        let mock = Arc::new(MockPortal::new());
+        let sessions = Arc::new(Mutex::new(SessionManager::new()));
+        sessions
+            .lock()
+            .await
+            .create_session("aa:bb:cc:dd:ee:03", 1_000_000, "bytes", 3600);
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        mock.set_usage("aa:bb:cc:dd:ee:03", 600);
+        run_tick(&sessions, &portal).await;
+        assert_eq!(
+            sessions
+                .lock()
+                .await
+                .get_session("aa:bb:cc:dd:ee:03")
+                .unwrap()
+                .used,
+            600
+        );
+
+        // The address no longer answers: what a rotation looks like from here.
+        mock.set_fail_poll(true);
+        run_tick(&sessions, &portal).await;
+        let mgr = sessions.lock().await;
+        let session = mgr
+            .get_session("aa:bb:cc:dd:ee:03")
+            .expect("the record stays");
+        assert_eq!(
+            session.used, 600,
+            "an unreadable meter is no reading of zero"
+        );
+        assert!(!mock.was_revoked("aa:bb:cc:dd:ee:03"));
+        drop(mgr);
+
+        mock.set_fail_poll(false);
+        mock.set_usage("aa:bb:cc:dd:ee:03", 900);
+        run_tick(&sessions, &portal).await;
+        assert_eq!(
+            sessions
+                .lock()
+                .await
+                .get_session("aa:bb:cc:dd:ee:03")
+                .unwrap()
+                .used,
+            900
+        );
+    }
+
+    #[tokio::test]
+    async fn a_moved_session_counts_what_it_carried_plus_its_new_attachment() {
+        let mock = Arc::new(MockPortal::new());
+        let sessions = Arc::new(Mutex::new(SessionManager::new()));
+        {
+            let mut mgr = sessions.lock().await;
+            mgr.create_session("aa:bb:cc:dd:ee:04", 560, "bytes", 3600);
+            let moved = mgr.sessions.get_mut("aa:bb:cc:dd:ee:04").unwrap();
+            moved.carried = 500;
+            moved.attachment_baseline = 100;
+        }
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        // The counter already includes the 100 bytes before the baseline.
+        mock.set_usage("aa:bb:cc:dd:ee:04", 150);
+        run_tick(&sessions, &portal).await;
+        assert_eq!(
+            sessions
+                .lock()
+                .await
+                .get_session("aa:bb:cc:dd:ee:04")
+                .unwrap()
+                .used,
+            550
+        );
+
+        mock.set_usage("aa:bb:cc:dd:ee:04", 160);
+        run_tick(&sessions, &portal).await;
+        assert!(
+            sessions
+                .lock()
+                .await
+                .get_session("aa:bb:cc:dd:ee:04")
+                .is_none(),
+            "the carried total is what gets spent"
+        );
+        assert!(mock.was_revoked("aa:bb:cc:dd:ee:04"));
+    }
+
+    #[tokio::test]
+    async fn an_unmoved_session_still_counts_its_own_counter() {
+        let mock = Arc::new(MockPortal::new());
+        let sessions = Arc::new(Mutex::new(SessionManager::new()));
+        sessions
+            .lock()
+            .await
+            .create_session("aa:bb:cc:dd:ee:05", 1_000, "bytes", 3600);
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        mock.set_usage("aa:bb:cc:dd:ee:05", 400);
+        run_tick(&sessions, &portal).await;
+        assert_eq!(
+            sessions
+                .lock()
+                .await
+                .get_session("aa:bb:cc:dd:ee:05")
+                .unwrap()
+                .used,
+            400
+        );
     }
 }

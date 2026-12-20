@@ -56,6 +56,30 @@ pub struct CustomerSession {
     /// serialized for binaries that predate it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_grant_id: Option<String>,
+    /// What the session had consumed before the attachment it is currently
+    /// delivered to (Go `Consumed`): a session rebind sets it, and nothing
+    /// else does. Zero for every session that never moved, which keeps
+    /// `used` meaning exactly what it always meant for them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub carried: u64,
+    /// The gate counter reading the current attachment started from (Go
+    /// `SetDataBaseline`): the attachment's own usage is a later reading
+    /// minus this.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attachment_baseline: u64,
+    /// The handle of the session ticket issued for this session, and the
+    /// horizon of the latest one: what lets a retirement path tell a record
+    /// a customer may still come back for. Memory-only like Go's unexported
+    /// fields: a restart invalidates every ticket, so there is nothing to
+    /// persist.
+    #[serde(skip)]
+    pub ticket_handle: Option<String>,
+    #[serde(skip)]
+    pub ticket_expires_at: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// Session manager with disk persistence to `sessions.json`.
@@ -177,6 +201,10 @@ impl SessionManager {
             granted_at: now,
             applied_grants: prior_grants,
             last_grant_id: None,
+            carried: 0,
+            attachment_baseline: 0,
+            ticket_handle: None,
+            ticket_expires_at: 0,
         };
         self.sessions.insert(mac.to_string(), session.clone());
         session
@@ -303,6 +331,10 @@ impl SessionManager {
             granted_at: 1,
             applied_grants: ids.iter().map(|s| s.to_string()).collect(),
             last_grant_id: None,
+            carried: 0,
+            attachment_baseline: 0,
+            ticket_handle: None,
+            ticket_expires_at: 0,
         };
         self.retire_grants(&session);
     }
@@ -495,10 +527,14 @@ impl SessionManager {
         count
     }
 
-    /// Update the `used` field for a session. No-op if session doesn't exist.
-    pub fn update_usage(&mut self, mac: &str, used: u64) {
+    /// Record the gate's latest reading for a session. `reading` is the
+    /// current attachment's own counter (bytes) or the time since the
+    /// session began (time); the session's `used` is what was carried into
+    /// this attachment plus this attachment's usage since its baseline. No-op
+    /// if the session doesn't exist.
+    pub fn update_usage(&mut self, mac: &str, reading: u64) {
         if let Some(s) = self.sessions.get_mut(mac) {
-            s.used = used;
+            s.used = s.carried + reading.saturating_sub(s.attachment_baseline);
         }
     }
 
