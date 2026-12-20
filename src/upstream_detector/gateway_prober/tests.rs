@@ -238,6 +238,29 @@ async fn an_empty_answer_is_refused() {
 }
 
 #[tokio::test]
+async fn a_prober_whose_client_cannot_be_built_fails_and_sends_nothing() {
+    // It is not given reqwest's default client in its place: that one
+    // follows redirects, and has no timeout.
+    let (url, heads) = gateway(vec![Answer::advertisement()]);
+    let prober = GatewayProber::from_client(
+        Err("the TLS backend did not start".into()),
+        3,
+        Duration::ZERO,
+    );
+
+    let refusal = prober
+        .probe_url(&url)
+        .await
+        .expect_err("no client, no probe");
+
+    assert!(
+        matches!(&refusal, DetectorError::ProbeRequest { ref reason, .. } if reason.contains("did not start")),
+        "{refusal}"
+    );
+    assert_eq!(requests_seen(&heads), 0);
+}
+
+#[tokio::test]
 async fn an_answer_over_one_mebibyte_is_refused() {
     let (url, _) = gateway(vec![Answer::ok(vec![b' '; BODY_LIMIT + 1])]);
 
@@ -278,6 +301,15 @@ async fn an_answer_that_is_no_advertisement_is_refused() {
     )]);
     let refusal = prober(1, Duration::ZERO)
         .probe_url(&no_mint)
+        .await
+        .expect_err("no mint named");
+    assert!(matches!(refusal, DetectorError::NoMintUrl), "{refusal}");
+
+    // With no content and no tags at all it is still read, and still names
+    // no mint: Go fills both fields with nothing.
+    let (bare, _) = gateway(vec![Answer::ok(r#"{"kind":10021}"#)]);
+    let refusal = prober(1, Duration::ZERO)
+        .probe_url(&bare)
         .await
         .expect_err("no mint named");
     assert!(matches!(refusal, DetectorError::NoMintUrl), "{refusal}");

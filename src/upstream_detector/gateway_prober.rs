@@ -2,8 +2,8 @@
 //!
 //! Go `tollGateProber` (`src/upstream_session_manager/tollgate_prober.go`
 //! at `0ebff6ff`) is two functions, and they are two here:
-//! [`GatewayProber::probe`] is `ProbeGatewayWithContext`, and
-//! [`GatewayProber::perform_request`] is `performRequestWithContext`.
+//! [`GatewayProber::probe`] is `ProbeGatewayWithContext`, and its
+//! `perform_request` is `performRequestWithContext`.
 //!
 //! A probe that continues on anything but exactly a 200 takes a captive
 //! portal's or a proxy's answer for a TollGate's, and that is the first call
@@ -52,7 +52,11 @@ pub struct GatewayInfo {
 }
 
 pub struct GatewayProber {
-    client: reqwest::Client,
+    /// The client, or why it could not be built: a prober in that state
+    /// answers every probe with that, and sends nothing. It is not given
+    /// reqwest's default client in its place, which follows redirects and
+    /// has no timeout.
+    client: Result<reqwest::Client, String>,
     retry_count: i32,
     retry_delay: Duration,
 }
@@ -76,7 +80,11 @@ impl GatewayProber {
         Self::from_client(build_client(timeout, false), retry_count, retry_delay)
     }
 
-    fn from_client(client: reqwest::Client, retry_count: i32, retry_delay: Duration) -> Self {
+    fn from_client(
+        client: Result<reqwest::Client, String>,
+        retry_count: i32,
+        retry_delay: Duration,
+    ) -> Self {
         GatewayProber {
             client,
             retry_count,
@@ -140,8 +148,11 @@ impl GatewayProber {
             url: url.to_string(),
             reason,
         };
-        let mut response = self
+        let client = self
             .client
+            .as_ref()
+            .map_err(|unbuilt| failed(unbuilt.clone()))?;
+        let mut response = client
             .get(url)
             .header(reqwest::header::USER_AGENT, USER_AGENT)
             .header(reqwest::header::ACCEPT, ACCEPT)
@@ -215,7 +226,7 @@ impl Default for GatewayProber {
 /// the 302 it is. A timeout of zero is no timeout, as in Go's `http.Client`.
 /// `no_proxy` keeps a test's request off any proxy the environment names;
 /// Go's client, like the one here, honours one.
-fn build_client(timeout: Duration, no_proxy: bool) -> reqwest::Client {
+fn build_client(timeout: Duration, no_proxy: bool) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
     if timeout > Duration::ZERO {
         builder = builder.timeout(timeout);
@@ -223,9 +234,9 @@ fn build_client(timeout: Duration, no_proxy: bool) -> reqwest::Client {
     if no_proxy {
         builder = builder.no_proxy();
     }
-    // A client that cannot be built at all (its TLS backend failing to
-    // start) falls back to reqwest's default: the probe still works.
-    builder.build().unwrap_or_default()
+    builder
+        .build()
+        .map_err(|e| format!("the probe's HTTP client could not be built: {e}"))
 }
 
 /// Go's three settings as the prober uses them.
