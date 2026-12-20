@@ -14,8 +14,8 @@
 //!   allotment, no metric, no MAC. It names a session; it never contains
 //!   one. A ticket carrying the entitlement would be a portable credential
 //!   worth stealing.
-//! - The signing key is drawn from the OS at first use and written nowhere,
-//!   and the store is process memory. A restart therefore invalidates every
+//! - The signing key is drawn from the OS when the process starts and
+//!   written nowhere, and the store is process memory. A restart therefore invalidates every
 //!   ticket by construction: the customer's access lives in the session
 //!   record, the gate and the meter, none of which are in the ticket.
 //!
@@ -189,7 +189,10 @@ pub fn new_handle() -> String {
 }
 
 impl TicketState {
-    /// A state with a key drawn from the OS and Go's default TTL.
+    /// A state with a key drawn from the OS and Go's default TTL. Go builds
+    /// its state lazily, on the first ticket; this one is built with the
+    /// application state, so the key is drawn when the process starts.
+    /// Nothing turns on the difference: the key is never written either way.
     pub fn new() -> Self {
         let mut key = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut key);

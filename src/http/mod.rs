@@ -22,6 +22,10 @@ pub struct AppState {
     /// Durable Lightning quote store — paid invoices must remain
     /// settleable across restarts (issue #9).
     pub ln_quotes: Arc<crate::lightning_quotes::QuoteStore>,
+    /// The session-ticket state: a signing key and the store of ticket
+    /// handles, both memory-only on purpose (Go `src/merchant/session_ticket.go`).
+    /// Nothing here survives a restart, so no ticket can either.
+    pub tickets: Arc<tokio::sync::Mutex<crate::session::ticket::TicketState>>,
 }
 
 /// Build the main HTTP router with all routes.
@@ -103,6 +107,9 @@ mod tests {
             verifier: Arc::new(crate::wallet::verify::TokenVerifier::new(vec![])),
             rate_limiter: Arc::new(crate::rate_limiter::RateLimiter::new(1000)),
             ln_quotes: Arc::new(crate::lightning_quotes::QuoteStore::load(quotes_dir.path())),
+            tickets: Arc::new(tokio::sync::Mutex::new(
+                crate::session::ticket::TicketState::new(),
+            )),
         }
     }
 

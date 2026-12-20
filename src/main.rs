@@ -482,6 +482,9 @@ async fn main() {
         verifier,
         rate_limiter,
         ln_quotes: ln_quotes.clone(),
+        tickets: Arc::new(tokio::sync::Mutex::new(
+            crate::session::ticket::TicketState::new(),
+        )),
     });
 
     {
@@ -851,6 +854,9 @@ mod tests {
                 1000,
             )),
             ln_quotes: Arc::new(lightning_quotes::QuoteStore::load(dir)),
+            tickets: Arc::new(tokio::sync::Mutex::new(
+                crate::session::ticket::TicketState::new(),
+            )),
         });
         (state, portal)
     }

@@ -2,31 +2,31 @@
 //!
 //! Port of Go `src/main.go` at `0ebff6ff`: `HandleSessionTicket` (:1555) and
 //! `HandleSessionRebind` (:1606), registered unconditionally by
-//! `registerIdentityRoutes` (:2058, :2063).
+//! `registerIdentityRoutes` (:2058, :2063), over the port of Go
+//! `src/merchant/session_ticket.go`: [`TicketState`] and
+//! [`SessionManager::rebind_move`].
 //!
 //! Both routes resolve the client from the socket — never from a `mac`
 //! parameter or a body field — because a ticket can only ever name the
-//! session of the device asking.
+//! session of the device asking, and the address a session moves to is never
+//! a client's claim.
 //!
-//! What the port can answer today, over what it has:
-//!
-//! - `/session/ticket`: 404 `no-session` for a client with no live session;
-//!   for a client WITH one, 500 `ticket-unavailable`. The port has no ticket
-//!   signer or attachment store (Go `src/merchant/session_ticket.go`), so it
-//!   cannot issue — Go's own answer when `IssueSessionTicket` fails for any
-//!   reason other than "no session".
-//! - `/session/rebind`: 400 `invalid-request` for a body without a ticket,
-//!   then 403 `ticket-invalid` for every ticket, because this process has
-//!   never issued one: no handle is known to it, exactly as after a module
-//!   restart in Go. The success answer and 409 `attachment-active` need
-//!   `RebindSession` and are unreachable here.
+//! A ticket is a signed, memory-only handle onto a session. `/session/ticket`
+//! issues one for the asking device's session. `/session/rebind` presents it
+//! from the device's new address and moves that session there: its meter, its
+//! start time and its handle, nothing else. A restart invalidates every
+//! ticket, so this surface can never carry access across one.
 
 use crate::http::AppState;
-use crate::session::SessionManager;
+use crate::portal::CaptivePortal;
+use crate::session::ticket::{new_handle, TicketState};
+use crate::session::{CustomerSession, RebindMove, RebindRefusal, SessionManager};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use std::net::SocketAddr;
+use std::path::Path;
+use tokio::sync::Mutex;
 
 /// Go `errDeviceUnresolvedCode` (main.go:957).
 const DEVICE_UNRESOLVED_CODE: &str = "device-unresolved";
@@ -49,13 +49,16 @@ pub async fn handle_session_ticket(
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
 ) -> Response {
     let mac = client_mac_from_socket(&headers, remote_addr);
-    let sessions = state.sessions.lock().await;
-    ticket_answer(&sessions, mac.as_deref())
+    issue_ticket(&state.tickets, &state.sessions, mac.as_deref()).await
 }
 
-/// The ticket route's answer once the socket has been read: `mac` is the
-/// resolved client, or `None` when it could not be identified.
-fn ticket_answer(sessions: &SessionManager, mac: Option<&str>) -> Response {
+/// Go `IssueSessionTicket` under `HandleSessionTicket`. `mac` is the client
+/// resolved from the socket, or `None` when it could not be identified.
+async fn issue_ticket(
+    tickets: &Mutex<TicketState>,
+    sessions: &Mutex<SessionManager>,
+    mac: Option<&str>,
+) -> Response {
     let Some(mac) = mac else {
         tracing::warn!("Session ticket refused: the client has no resolvable identity");
         return refuse(
@@ -64,10 +67,18 @@ fn ticket_answer(sessions: &SessionManager, mac: Option<&str>) -> Response {
             DEVICE_UNRESOLVED_MESSAGE,
         );
     };
-    if !sessions.is_active(mac) {
-        // Nothing to name. /session-state already tells a portal whether this
-        // is a first-time visitor or a spent session, so the honest answer is
-        // a distinct code rather than an empty ticket.
+
+    // Go's lock order: the ticket state, then the sessions. The rebind takes
+    // them the same way round.
+    let mut tickets = tickets.lock().await;
+    let mut sessions = sessions.lock().await;
+
+    let now = unix_secs();
+    let Some(session) = sessions
+        .sessions
+        .get_mut(mac)
+        .filter(|session| names_a_session(session, now))
+    else {
         tracing::info!(
             mac,
             "Session ticket refused: the client has no session to bind a ticket to"
@@ -77,29 +88,66 @@ fn ticket_answer(sessions: &SessionManager, mac: Option<&str>) -> Response {
             "no-session",
             "no session to issue a ticket for",
         );
-    }
-    tracing::error!(
-        mac,
-        "Could not issue a session ticket: this port has no ticket signer or attachment store"
-    );
-    refuse(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "ticket-unavailable",
-        "could not issue a session ticket",
-    )
+    };
+
+    // The handle lives on the session, so every ticket issued for it — one
+    // per browser tab — names the same handle, and a later one never
+    // invalidates an earlier one.
+    let handle = session.ticket_handle.clone().unwrap_or_else(new_handle);
+    let (ticket, expires_at) = tickets.issue(&handle, mac);
+    session.ticket_handle = Some(handle);
+    session.ticket_expires_at = expires_at;
+
+    let body = serde_json::to_string(&TicketIssued {
+        status: 1,
+        ticket: &ticket,
+        expires_at,
+    })
+    .unwrap_or_default();
+    answer(StatusCode::OK, body)
+}
+
+/// Whether a record still names a session a ticket can be issued for (Go
+/// `sessionHasExpired`, read the other way round). Only a TIME session ends
+/// by being used up. A byte session that has just reached its cap still names
+/// its session until the monitor retires the record: Go answers the same,
+/// and the ticket then names nothing, since the handle lives on the record.
+fn names_a_session(session: &CustomerSession, now: u64) -> bool {
+    session.expiry > now && (!is_time_metric(&session.metric) || session.used < session.allotment)
+}
+
+fn is_time_metric(metric: &str) -> bool {
+    metric == "milliseconds" || metric == "time"
 }
 
 pub async fn handle_session_rebind(
+    State(state): State<AppState>,
     headers: HeaderMap,
     ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
     body: axum::body::Bytes,
 ) -> Response {
     let mac = client_mac_from_socket(&headers, remote_addr);
-    rebind_answer(mac.as_deref(), &body)
+    rebind_session(
+        &state.tickets,
+        &state.sessions,
+        state.portal.as_ref(),
+        mac.as_deref(),
+        &body,
+        &crate::config::config_dir(),
+    )
+    .await
 }
 
-/// The rebind route's answer once the socket has been read.
-fn rebind_answer(mac: Option<&str>, body: &[u8]) -> Response {
+/// Go `RebindSession` under `HandleSessionRebind`. `config_dir` is where the
+/// session records live: the move is saved there before any gate is touched.
+async fn rebind_session(
+    tickets: &Mutex<TicketState>,
+    sessions: &Mutex<SessionManager>,
+    portal: &dyn CaptivePortal,
+    mac: Option<&str>,
+    body: &[u8],
+    config_dir: &Path,
+) -> Response {
     let Some(mac) = mac else {
         tracing::warn!("Session rebind refused: the client has no resolvable identity");
         return refuse(
@@ -108,21 +156,206 @@ fn rebind_answer(mac: Option<&str>, body: &[u8]) -> Response {
             DEVICE_UNRESOLVED_MESSAGE,
         );
     };
-    if !carries_ticket(body) {
+    let Some(ticket) = ticket_of(body) else {
         return refuse(
             StatusCode::BAD_REQUEST,
             "invalid-request",
             "a session ticket is required",
         );
+    };
+
+    // Held for the whole rebind, as Go holds its ticket-state lock: two
+    // rebinds presenting one ticket cannot interleave.
+    let mut tickets = tickets.lock().await;
+
+    let verified = match tickets.verify(&ticket) {
+        Ok(verified) => verified,
+        Err(error) => {
+            tracing::warn!(
+                mac,
+                error = ?error,
+                "Session rebind refused: the ticket is not usable"
+            );
+            return refuse(
+                StatusCode::FORBIDDEN,
+                "ticket-invalid",
+                "this session ticket is not valid; request a new one",
+            );
+        }
+    };
+    let previous = verified.mac.as_str();
+
+    if previous != mac {
+        // A session may be delivered to exactly one live address at a time,
+        // and that is asked before any state moves. The probe is read-only.
+        // When the gate cannot answer at all the rebind proceeds: failing
+        // closed would strand a legitimate rotation on a flaky daemon. That
+        // gap is Go's, and is stated in its decision record rather than
+        // hidden.
+        match portal.client_state(previous).await {
+            Ok(client) if client.authenticated => {
+                tracing::info!(
+                    mac,
+                    previous,
+                    "Session rebind refused: the previous attachment is still authenticated"
+                );
+                return refuse(
+                    StatusCode::CONFLICT,
+                    "attachment-active",
+                    "this session is still in use at its previous address; reconnect and try again once that device has left the network",
+                );
+            }
+            Ok(_) => {}
+            Err(error) => tracing::warn!(
+                mac,
+                previous,
+                error = %error,
+                "session rebind: could not confirm that the previous attachment is gone; proceeding on an unanswerable gate"
+            ),
+        }
     }
-    // This process issues no tickets, so no handle is known to it. That is
-    // Go's state right after a module restart (the memory-only key and
-    // store): the ticket cannot be used, and the client must ask for another.
-    tracing::warn!(mac, "Session rebind refused: the ticket is not usable");
-    refuse(
-        StatusCode::FORBIDDEN,
-        "ticket-invalid",
-        "this session ticket is not valid; request a new one",
+
+    // The highest reading seen for the attachment being left, when it still
+    // gives one. Asked before the session lock: it is a gate command.
+    let live_reading = if previous == mac {
+        None
+    } else {
+        portal.poll_usage(previous).await.ok().map(|(used, _)| used)
+    };
+
+    // The move itself is the only thing under the session lock, so a slow
+    // gate command never stalls purchases, renewals, expiry or a usage poll.
+    let moved = {
+        let mut sessions = sessions.lock().await;
+        match sessions.rebind_move(previous, mac, &verified.handle, live_reading) {
+            Ok(RebindMove::AlreadyHere(session)) => {
+                let usage = format!("{}/{}", session.used, session.allotment);
+                return answer(
+                    StatusCode::OK,
+                    serde_json::to_string(&Rebound {
+                        status: 1,
+                        mac,
+                        usage,
+                    })
+                    .unwrap_or_default(),
+                );
+            }
+            Ok(RebindMove::Moved(moved)) => {
+                // The record's address is what a restart reads back, so the
+                // move is durable before any gate is touched: a move that
+                // cannot be saved is not made.
+                if let Err(error) = sessions.save_now(config_dir) {
+                    tracing::error!(
+                        mac,
+                        previous,
+                        error = %error,
+                        "Session rebind failed: the moved session could not be saved"
+                    );
+                    sessions.rebind_roll_back(mac, moved.before.clone(), moved.displaced.clone());
+                    return refuse(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "rebind-failed",
+                        "could not rebind the session",
+                    );
+                }
+                moved
+            }
+            Err(RebindRefusal::Unknown) => {
+                tracing::warn!(
+                    mac,
+                    previous,
+                    "Session rebind refused: the ticket names no session here"
+                );
+                return refuse(
+                    StatusCode::FORBIDDEN,
+                    "ticket-invalid",
+                    "this session ticket is not valid; request a new one",
+                );
+            }
+        }
+    };
+
+    // The ticket now names the new address, like the record does.
+    let attachment_before = tickets.move_attachment(&verified.handle, mac);
+
+    // The new attachment is metered against its own baseline. If the gate
+    // cannot report its counters yet the baseline stays zero: that
+    // under-counts this attachment until its next reading, which is the
+    // honest direction to err in, and it cannot drop the carried total, which
+    // is already on the record.
+    if moved.moved.metric == "bytes" {
+        match portal.poll_usage(mac).await {
+            Ok((reading, _)) => {
+                sessions.lock().await.set_attachment_baseline(mac, reading);
+            }
+            Err(error) => tracing::warn!(
+                mac,
+                error = %error,
+                "session rebind: could not read the new attachment's counters, so its metering starts from zero"
+            ),
+        }
+    }
+
+    // A rebind that moved the record without opening the gate would hand the
+    // customer a receipt, not the internet: they arrive as a fresh
+    // preauthenticated client, and nothing else authorizes a rotated address.
+    if let Err(error) = portal.grant_access(mac).await {
+        // Rolled back rather than left half-delivered: the customer keeps the
+        // access they already had, the ticket stays valid, and the rebind can
+        // simply be retried.
+        tracing::error!(
+            mac,
+            previous,
+            error = %error,
+            "Session rebind failed: could not authorize the new attachment"
+        );
+        let mut sessions = sessions.lock().await;
+        sessions.rebind_roll_back(mac, moved.before, moved.displaced);
+        if let Err(error) = sessions.save_now(config_dir) {
+            tracing::error!(
+                mac,
+                previous,
+                error = %error,
+                "session rebind: could not save the record after putting it back"
+            );
+        }
+        if let Some(attachment) = attachment_before {
+            tickets.restore_attachment(attachment);
+        }
+        return refuse(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "rebind-failed",
+            "could not rebind the session",
+        );
+    }
+    drop(tickets);
+
+    // Make before break: only now is the previous attachment's gate torn
+    // down. Left open, it would be an open, unmetered gate on an address the
+    // session no longer tracks. A failed close is not a close, and is
+    // reported as exactly that: the rebind succeeded, and the customer has
+    // access at the new address.
+    if previous != mac {
+        if let Err(error) = portal.revoke_access(previous).await {
+            tracing::error!(
+                mac,
+                previous,
+                error = %error,
+                "session rebind moved the session but could NOT confirm the previous attachment is closed: that address must be deauthorized by hand"
+            );
+        }
+    }
+
+    let usage = format!("{}/{}", moved.moved.used, moved.moved.allotment);
+    tracing::info!(mac, previous, usage, "Session rebind completed");
+    answer(
+        StatusCode::OK,
+        serde_json::to_string(&Rebound {
+            status: 1,
+            mac,
+            usage,
+        })
+        .unwrap_or_default(),
     )
 }
 
@@ -134,23 +367,27 @@ struct RebindRequest {
     ticket: String,
 }
 
-/// Whether the body carries a non-blank `ticket`. Like Go's streaming
-/// decoder, only the first JSON value of the first 8 KiB is read, and the
-/// request only from an object (a bare `null` leaves it empty) — serde would
-/// otherwise fill the struct from a sequence.
-fn carries_ticket(body: &[u8]) -> bool {
+/// The ticket a rebind body carries. Like Go's streaming decoder, only the
+/// first JSON value of the first 8 KiB is read, and the request only from an
+/// object (a bare `null` leaves it empty) — serde would otherwise fill the
+/// struct from a sequence. The ticket is not trimmed: Go verifies it as it
+/// was sent, and one wrapped in spaces does not verify.
+fn ticket_of(body: &[u8]) -> Option<String> {
     let limited = &body[..body.len().min(REBIND_BODY_LIMIT)];
     let opens_an_object = limited
         .iter()
         .copied()
         .find(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
         .is_some_and(|byte| byte == b'{');
-    opens_an_object
-        && serde_json::Deserializer::from_slice(limited)
-            .into_iter::<RebindRequest>()
-            .next()
-            .and_then(|request| request.ok())
-            .is_some_and(|request| !request.ticket.trim().is_empty())
+    let request = opens_an_object
+        .then(|| {
+            serde_json::Deserializer::from_slice(limited)
+                .into_iter::<RebindRequest>()
+                .next()
+                .and_then(|request| request.ok())
+        })
+        .flatten()?;
+    (!request.ticket.trim().is_empty()).then_some(request.ticket)
 }
 
 /// The requesting client's MAC, resolved from the socket (Go
@@ -168,20 +405,27 @@ fn usable_mac(mac: Option<String>) -> Option<String> {
     (!mac.is_empty() && mac != ZERO_MAC).then_some(mac)
 }
 
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn answer(status: StatusCode, body: String) -> Response {
+    (status, [("content-type", "application/json")], body).into_response()
+}
+
 /// Go `sessionTicketResponse` and `sessionRebindResponse` share one refusal
 /// shape: `status` 0 with an `error` sentence and a machine-readable `code`.
 fn refuse(status: StatusCode, code: &str, message: &str) -> Response {
-    (
-        status,
-        [("content-type", "application/json")],
-        serde_json::to_string(&Refusal {
-            status: 0,
-            error: message,
-            code,
-        })
-        .unwrap_or_default(),
-    )
-        .into_response()
+    let body = serde_json::to_string(&Refusal {
+        status: 0,
+        error: message,
+        code,
+    })
+    .unwrap_or_default();
+    answer(status, body)
 }
 
 #[derive(serde::Serialize)]
@@ -191,17 +435,232 @@ struct Refusal<'a> {
     code: &'a str,
 }
 
+/// Go `sessionTicketResponse` on success: the fields `omitempty` leaves out
+/// are the refusal's.
+#[derive(serde::Serialize)]
+struct TicketIssued<'a> {
+    status: u8,
+    ticket: &'a str,
+    expires_at: u64,
+}
+
+/// Go `sessionRebindResponse` on success.
+#[derive(serde::Serialize)]
+struct Rebound<'a> {
+    status: u8,
+    mac: &'a str,
+    usage: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::portal::ClientState;
+    use async_trait::async_trait;
+    use base64::Engine;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
+    /// Where the session was bought.
     const CLIENT_MAC: &str = "02:11:22:33:44:55";
+    /// Where the same device asks from after rotating its address.
+    const NEW_MAC: &str = "02:11:22:33:44:66";
     const A_TICKET: &str = r#"{"ticket":"v1.cGF5bG9hZA.c2ln"}"#;
+    const ATTACHMENT_ACTIVE: &str = r#"{"status":0,"error":"this session is still in use at its previous address; reconnect and try again once that device has left the network","code":"attachment-active"}"#;
+    const TICKET_INVALID: &str = r#"{"status":0,"error":"this session ticket is not valid; request a new one","code":"ticket-invalid"}"#;
+    const REBIND_FAILED: &str =
+        r#"{"status":0,"error":"could not rebind the session","code":"rebind-failed"}"#;
 
-    fn live_sessions() -> SessionManager {
-        let mut sessions = SessionManager::new();
-        sessions.create_session(CLIENT_MAC, 100 * 1024 * 1024, "bytes", 3600);
-        sessions
+    /// A gate whose answers each test sets. An address that is not listed is
+    /// not registered, and one that is listed is not authenticated unless the
+    /// test says so.
+    struct FakePortal {
+        authenticated: std::sync::Mutex<Vec<String>>,
+        readings: std::sync::Mutex<Vec<(String, u64)>>,
+        unanswerable: AtomicBool,
+        grant_fails: AtomicBool,
+        revoke_fails: AtomicBool,
+        poll_fails: AtomicBool,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl FakePortal {
+        fn new() -> Self {
+            FakePortal {
+                authenticated: std::sync::Mutex::new(Vec::new()),
+                readings: std::sync::Mutex::new(Vec::new()),
+                unanswerable: AtomicBool::new(false),
+                grant_fails: AtomicBool::new(false),
+                revoke_fails: AtomicBool::new(false),
+                poll_fails: AtomicBool::new(false),
+                calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn note(&self, call: &str) {
+            self.calls.lock().unwrap().push(call.to_string());
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn refused(error: &str) -> crate::error::AppError {
+            crate::error::AppError::Internal(error.to_string())
+        }
+    }
+
+    #[async_trait]
+    impl CaptivePortal for FakePortal {
+        async fn grant_access(&self, mac: &str) -> Result<(), crate::error::AppError> {
+            self.note(&format!("grant {mac}"));
+            if self.grant_fails.load(Ordering::SeqCst) {
+                return Err(Self::refused("ndsctl auth failed"));
+            }
+            Ok(())
+        }
+
+        async fn revoke_access(&self, mac: &str) -> Result<(), crate::error::AppError> {
+            self.note(&format!("revoke {mac}"));
+            if self.revoke_fails.load(Ordering::SeqCst) {
+                return Err(Self::refused("ndsctl deauth failed"));
+            }
+            Ok(())
+        }
+
+        async fn poll_usage(&self, mac: &str) -> Result<(u64, u64), crate::error::AppError> {
+            self.note(&format!("poll {mac}"));
+            if self.poll_fails.load(Ordering::SeqCst) {
+                return Err(Self::refused("ndsctl state failed"));
+            }
+            let used = self
+                .readings
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(address, _)| address == mac)
+                .map(|(_, used)| *used)
+                .unwrap_or(0);
+            Ok((used, 0))
+        }
+
+        async fn is_authenticated(&self, mac: &str) -> bool {
+            self.authenticated.lock().unwrap().iter().any(|a| a == mac)
+        }
+
+        async fn client_state(&self, mac: &str) -> Result<ClientState, crate::error::AppError> {
+            self.note(&format!("probe {mac}"));
+            if self.unanswerable.load(Ordering::SeqCst) {
+                return Err(Self::refused("ndsctl json failed"));
+            }
+            let authenticated = self.is_authenticated(mac).await;
+            Ok(ClientState {
+                registered: authenticated,
+                authenticated,
+            })
+        }
+    }
+
+    struct Rig {
+        tickets: Mutex<TicketState>,
+        sessions: Mutex<SessionManager>,
+        portal: Arc<FakePortal>,
+        /// This rig's own directory for session records, handed to the route
+        /// directly: `TOLLGATE_TEST_CONFIG_DIR` is process-wide, and tests
+        /// elsewhere set it without being serialized against these.
+        dir: tempfile::TempDir,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            Rig {
+                tickets: Mutex::new(TicketState::new()),
+                sessions: Mutex::new(SessionManager::new()),
+                portal: Arc::new(FakePortal::new()),
+                dir: tempfile::tempdir().unwrap(),
+            }
+        }
+
+        /// A bytes session of `allotment` at `CLIENT_MAC` with `used` of it
+        /// consumed, both on the record and at the gate.
+        async fn with_session(allotment: u64, used: u64) -> Self {
+            let rig = Rig::new();
+            {
+                let mut sessions = rig.sessions.lock().await;
+                sessions.create_session(CLIENT_MAC, allotment, "bytes", 3600);
+                sessions.update_usage(CLIENT_MAC, used);
+            }
+            rig.portal
+                .readings
+                .lock()
+                .unwrap()
+                .push((CLIENT_MAC.to_string(), used));
+            rig
+        }
+
+        /// What `/session/ticket` answers the device at `mac`.
+        async fn issue(&self, mac: &str) -> Response {
+            issue_ticket(&self.tickets, &self.sessions, Some(mac)).await
+        }
+
+        /// A ticket the route has just issued for the device at `mac`.
+        async fn ticket_for(&self, mac: &str) -> String {
+            let body = body_of(self.issue(mac).await, StatusCode::OK).await;
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["ticket"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+
+        /// What `/session/rebind` answers the device at `mac` presenting
+        /// `ticket`.
+        async fn rebind(&self, mac: &str, ticket: &str) -> Response {
+            self.rebind_dir(mac, ticket, self.dir.path()).await
+        }
+
+        /// The same, with the records in `dir`.
+        async fn rebind_dir(&self, mac: &str, ticket: &str, dir: &Path) -> Response {
+            let body = serde_json::to_string(&serde_json::json!({ "ticket": ticket })).unwrap();
+            rebind_session(
+                &self.tickets,
+                &self.sessions,
+                self.portal.as_ref(),
+                Some(mac),
+                body.as_bytes(),
+                dir,
+            )
+            .await
+        }
+
+        /// What `/session/rebind` answers the device at `mac` for a body
+        /// sent exactly as given.
+        async fn rebind_raw(&self, mac: &str, body: &str) -> Response {
+            rebind_session(
+                &self.tickets,
+                &self.sessions,
+                self.portal.as_ref(),
+                Some(mac),
+                body.as_bytes(),
+                self.dir.path(),
+            )
+            .await
+        }
+
+        async fn session_at(&self, mac: &str) -> Option<CustomerSession> {
+            self.sessions.lock().await.get_session(mac).cloned()
+        }
+
+        /// What the gate was asked, in order.
+        fn calls(&self) -> Vec<String> {
+            self.portal.calls()
+        }
+
+        /// The gate's next reading for `mac`.
+        fn reading_at(&self, mac: &str, used: u64) {
+            let mut readings = self.portal.readings.lock().unwrap();
+            readings.retain(|(address, _)| address != mac);
+            readings.push((mac.to_string(), used));
+        }
     }
 
     async fn body_of(response: Response, status: StatusCode) -> String {
@@ -213,9 +672,46 @@ mod tests {
         String::from_utf8(bytes.to_vec()).unwrap()
     }
 
+    fn payload_of(ticket: &str) -> serde_json::Value {
+        let payload = ticket.split('.').nth(1).expect("a payload part");
+        serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload)
+                .expect("base64url payload"),
+        )
+        .expect("a JSON payload")
+    }
+
+    /// The signed payload of `ticket`.
+    #[tokio::test]
+    async fn a_ticket_carries_a_handle_and_a_lifetime_and_nothing_else() {
+        let rig = Rig::with_session(1_000, 400).await;
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+
+        let payload = payload_of(&ticket);
+
+        let mut keys: Vec<&str> = payload
+            .as_object()
+            .expect("a JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["exp", "handle", "iat"],
+            "a handle and a lifetime: {payload}"
+        );
+        assert!(
+            !payload.to_string().contains(CLIENT_MAC),
+            "a ticket names a session; it never contains one: {payload}"
+        );
+    }
+
     #[tokio::test]
     async fn ticket_refuses_an_unidentifiable_client() {
-        let response = ticket_answer(&SessionManager::new(), None);
+        let rig = Rig::new();
+        let response = issue_ticket(&rig.tickets, &rig.sessions, None).await;
         assert_eq!(
             body_of(response, StatusCode::BAD_REQUEST).await,
             r#"{"status":0,"error":"We could not identify your device on the network. Reconnect to the TollGate Wi-Fi and try again.","code":"device-unresolved"}"#
@@ -224,7 +720,8 @@ mod tests {
 
     #[tokio::test]
     async fn ticket_without_a_session_is_not_found() {
-        let response = ticket_answer(&SessionManager::new(), Some(CLIENT_MAC));
+        let rig = Rig::new();
+        let response = rig.issue(CLIENT_MAC).await;
         assert_eq!(
             body_of(response, StatusCode::NOT_FOUND).await,
             r#"{"status":0,"error":"no session to issue a ticket for","code":"no-session"}"#
@@ -232,51 +729,132 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ticket_for_a_spent_or_expired_session_is_not_found() {
-        let mut spent = live_sessions();
-        spent.update_usage(CLIENT_MAC, 100 * 1024 * 1024);
-        let body = body_of(
-            ticket_answer(&spent, Some(CLIENT_MAC)),
-            StatusCode::NOT_FOUND,
-        )
-        .await;
-        assert!(body.contains("\"no-session\""), "{body}");
-
-        let mut expired = SessionManager::new();
-        expired.create_session(CLIENT_MAC, 100 * 1024 * 1024, "bytes", 0);
-        let body = body_of(
-            ticket_answer(&expired, Some(CLIENT_MAC)),
-            StatusCode::NOT_FOUND,
-        )
-        .await;
-        assert!(body.contains("\"no-session\""), "{body}");
+    async fn ticket_for_an_expired_or_used_up_time_session_is_not_found() {
+        let rig = Rig::new();
+        {
+            let mut sessions = rig.sessions.lock().await;
+            sessions.create_session(CLIENT_MAC, 1_000, "bytes", 0);
+            sessions.create_session(NEW_MAC, 60_000, "milliseconds", 3600);
+            sessions.update_usage(NEW_MAC, 60_000);
+        }
+        for mac in [CLIENT_MAC, NEW_MAC] {
+            let body = body_of(rig.issue(mac).await, StatusCode::NOT_FOUND).await;
+            assert!(body.contains("\"no-session\""), "{mac}: {body}");
+        }
+        assert!(rig.calls().is_empty(), "issuing asks the gate nothing");
     }
 
     #[tokio::test]
-    async fn ticket_for_a_live_session_cannot_be_issued() {
-        let response = ticket_answer(&live_sessions(), Some(CLIENT_MAC));
+    async fn a_byte_session_that_has_just_reached_its_cap_still_names_a_session() {
+        // Go's `sessionHasExpired` ends only a TIME session by usage. A byte
+        // session names its session until the monitor retires the record.
+        let rig = Rig::with_session(1_000, 1_000).await;
+
+        let response = rig.issue(CLIENT_MAC).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn ticket_for_a_live_session_is_issued_and_names_it() {
+        let rig = Rig::with_session(1_000, 400).await;
+        let before = unix_secs();
+
+        let body = body_of(rig.issue(CLIENT_MAC).await, StatusCode::OK).await;
+        let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+        assert_eq!(answer["status"], 1, "{body}");
+        let ticket = answer["ticket"].as_str().expect("a ticket");
+        assert!(ticket.starts_with("v1."), "{body}");
+        let expires_at = answer["expires_at"].as_u64().expect("an expiry");
+        assert!(
+            expires_at > before && expires_at <= unix_secs() + 12 * 60 * 60,
+            "a ticket lives twelve hours: {body}"
+        );
+        assert!(
+            body.starts_with(r#"{"status":1,"ticket":"v1."#),
+            "status, ticket, then expiry, and no refusal fields: {body}"
+        );
+        let tail = body.rsplit(',').next().unwrap();
+        let digits = tail
+            .strip_prefix(r#""expires_at":"#)
+            .and_then(|rest| rest.strip_suffix('}'))
+            .unwrap_or_else(|| panic!("an expiry closes the body: {body}"));
+        assert!(
+            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()),
+            "{body}"
+        );
+
+        let verified = rig
+            .tickets
+            .lock()
+            .await
+            .verify(ticket)
+            .expect("a ticket just issued verifies");
         assert_eq!(
-            body_of(response, StatusCode::INTERNAL_SERVER_ERROR).await,
-            r#"{"status":0,"error":"could not issue a session ticket","code":"ticket-unavailable"}"#
+            verified.mac, CLIENT_MAC,
+            "it names the asking device's session"
+        );
+        assert_eq!(verified.expires_at, expires_at);
+
+        let session = rig.session_at(CLIENT_MAC).await.unwrap();
+        assert_eq!(
+            session.ticket_handle.as_deref(),
+            Some(verified.handle.as_str())
+        );
+        assert_eq!(session.ticket_expires_at, expires_at);
+        assert!(
+            !serde_json::to_string(&session).unwrap().contains("ticket"),
+            "and nothing of it is written to the record's file"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_ticket_for_a_session_names_the_same_session() {
+        let rig = Rig::with_session(1_000, 400).await;
+
+        let first = rig.ticket_for(CLIENT_MAC).await;
+        let second = rig.ticket_for(CLIENT_MAC).await;
+
+        // The envelope is a signature over a handle and two instants, not a
+        // nonce: two issued in one second are the same bytes, as in Go.
+        let mut tickets = rig.tickets.lock().await;
+        let handles: Vec<String> = [&first, &second]
+            .iter()
+            .map(|ticket| tickets.verify(ticket).expect("verifies").handle)
+            .collect();
+        assert_eq!(handles[0], handles[1], "one handle for one session");
+        assert_eq!(
+            handles[0],
+            rig.session_at(CLIENT_MAC)
+                .await
+                .unwrap()
+                .ticket_handle
+                .unwrap()
         );
     }
 
     #[tokio::test]
     async fn ticket_is_answered_for_the_socket_client_only() {
         // Another device's live session gives the caller no ticket.
-        let mut sessions = SessionManager::new();
-        sessions.create_session("02:11:22:33:44:66", 100 * 1024 * 1024, "bytes", 3600);
-        let body = body_of(
-            ticket_answer(&sessions, Some(CLIENT_MAC)),
-            StatusCode::NOT_FOUND,
-        )
-        .await;
+        let rig = Rig::with_session(1_000, 400).await;
+        let response = rig.issue(NEW_MAC).await;
+        let body = body_of(response, StatusCode::NOT_FOUND).await;
         assert!(body.contains("\"no-session\""), "{body}");
     }
 
     #[tokio::test]
     async fn rebind_refuses_an_unidentifiable_client_before_reading_the_ticket() {
-        let response = rebind_answer(None, A_TICKET.as_bytes());
+        let rig = Rig::new();
+        let response = rebind_session(
+            &rig.tickets,
+            &rig.sessions,
+            rig.portal.as_ref(),
+            None,
+            A_TICKET.as_bytes(),
+            rig.dir.path(),
+        )
+        .await;
         assert_eq!(
             body_of(response, StatusCode::BAD_REQUEST).await,
             r#"{"status":0,"error":"We could not identify your device on the network. Reconnect to the TollGate Wi-Fi and try again.","code":"device-unresolved"}"#
@@ -285,6 +863,7 @@ mod tests {
 
     #[tokio::test]
     async fn rebind_without_a_usable_ticket_is_an_invalid_request() {
+        let rig = Rig::new();
         for body in [
             "",
             "{}",
@@ -299,7 +878,15 @@ mod tests {
             r#"["v1.cGF5bG9hZA.c2ln"]"#,
             r#""v1.cGF5bG9hZA.c2ln""#,
         ] {
-            let response = rebind_answer(Some(CLIENT_MAC), body.as_bytes());
+            let response = rebind_session(
+                &rig.tickets,
+                &rig.sessions,
+                rig.portal.as_ref(),
+                Some(NEW_MAC),
+                body.as_bytes(),
+                rig.dir.path(),
+            )
+            .await;
             assert_eq!(
                 body_of(response, StatusCode::BAD_REQUEST).await,
                 r#"{"status":0,"error":"a session ticket is required","code":"invalid-request"}"#,
@@ -310,36 +897,317 @@ mod tests {
 
     #[tokio::test]
     async fn rebind_refuses_every_ticket_this_process_cannot_know() {
+        let rig = Rig::with_session(1_000, 400).await;
         for ticket in [
             "v1.cGF5bG9hZA.c2ln",
             "not-a-ticket",
             "v1..",
             "  v1.cGF5bG9hZA.c2ln  ",
         ] {
-            let body = format!(r#"{{"ticket":"{ticket}"}}"#);
-            let response = rebind_answer(Some(CLIENT_MAC), body.as_bytes());
+            let response = rig.rebind(NEW_MAC, ticket).await;
             assert_eq!(
                 body_of(response, StatusCode::FORBIDDEN).await,
-                r#"{"status":0,"error":"this session ticket is not valid; request a new one","code":"ticket-invalid"}"#,
+                TICKET_INVALID,
                 "ticket {ticket:?}"
             );
         }
+        assert!(
+            rig.calls().is_empty(),
+            "an unusable ticket is refused before the gate is asked anything"
+        );
 
         // Leading whitespace does not hide the object.
-        let response = rebind_answer(
-            Some(CLIENT_MAC),
+        let response = rebind_session(
+            &rig.tickets,
+            &rig.sessions,
+            rig.portal.as_ref(),
+            Some(NEW_MAC),
             b" \n\t{\"ticket\":\"v1.cGF5bG9hZA.c2ln\"}",
-        );
+            rig.dir.path(),
+        )
+        .await;
         let answer = body_of(response, StatusCode::FORBIDDEN).await;
         assert!(answer.contains("\"ticket-invalid\""), "{answer}");
     }
 
     #[tokio::test]
+    async fn a_ticket_from_before_a_restart_moves_nothing() {
+        let before = Rig::with_session(1_000, 400).await;
+        let ticket = before.ticket_for(CLIENT_MAC).await;
+
+        // The same session, read back after a restart: the key and the store
+        // were memory-only, so the record no longer carries the handle.
+        let after = Rig::new();
+        {
+            let mut sessions = after.sessions.lock().await;
+            let mut restored = before.session_at(CLIENT_MAC).await.unwrap();
+            restored.ticket_handle = None;
+            restored.ticket_expires_at = 0;
+            sessions.sessions.insert(CLIENT_MAC.to_string(), restored);
+        }
+
+        let response = after.rebind(NEW_MAC, &ticket).await;
+
+        assert_eq!(
+            body_of(response, StatusCode::FORBIDDEN).await,
+            TICKET_INVALID
+        );
+        assert!(after.session_at(NEW_MAC).await.is_none());
+        assert!(after.session_at(CLIENT_MAC).await.is_some());
+        assert!(after.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rebind_moves_the_session_to_the_asking_address() {
+        let rig = Rig::with_session(1_000, 400).await;
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+
+        let response = rig.rebind(NEW_MAC, &ticket).await;
+
+        assert_eq!(
+            body_of(response, StatusCode::OK).await,
+            format!(r#"{{"status":1,"mac":"{NEW_MAC}","usage":"400/1000"}}"#)
+        );
+        let moved = rig
+            .session_at(NEW_MAC)
+            .await
+            .expect("delivered at the new address");
+        assert_eq!(moved.used, 400, "the meter is carried");
+        assert_eq!(moved.carried, 400);
+        assert!(
+            rig.session_at(CLIENT_MAC).await.is_none(),
+            "and no longer at the old one"
+        );
+        assert_eq!(
+            rig.calls(),
+            [
+                format!("probe {CLIENT_MAC}"),
+                format!("poll {CLIENT_MAC}"),
+                format!("poll {NEW_MAC}"),
+                format!("grant {NEW_MAC}"),
+                format!("revoke {CLIENT_MAC}"),
+            ],
+            "asked, measured, opened, and only then closed"
+        );
+
+        // The record on disk says what the record in memory says.
+        let on_disk = SessionManager::load_from_disk(rig.dir.path());
+        assert!(on_disk.get_session(NEW_MAC).is_some());
+        assert!(on_disk.get_session(CLIENT_MAC).is_none());
+        assert_eq!(on_disk.get_session(NEW_MAC).unwrap().used, 400);
+    }
+
+    #[tokio::test]
+    async fn the_same_ticket_presented_again_from_the_new_address_changes_nothing() {
+        let rig = Rig::with_session(1_000, 400).await;
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+        rig.rebind(NEW_MAC, &ticket).await;
+        rig.portal.calls.lock().unwrap().clear();
+
+        let response = rig.rebind(NEW_MAC, &ticket).await;
+
+        assert_eq!(
+            body_of(response, StatusCode::OK).await,
+            format!(r#"{{"status":1,"mac":"{NEW_MAC}","usage":"400/1000"}}"#)
+        );
+        assert!(
+            rig.calls().is_empty(),
+            "already delivered here: the gate is not asked, opened or closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rebind_to_the_address_the_session_is_already_at_changes_nothing() {
+        let rig = Rig::with_session(1_000, 400).await;
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+
+        let response = rig.rebind(CLIENT_MAC, &ticket).await;
+
+        assert_eq!(
+            body_of(response, StatusCode::OK).await,
+            format!(r#"{{"status":1,"mac":"{CLIENT_MAC}","usage":"400/1000"}}"#)
+        );
+        assert!(rig.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rebind_is_refused_while_the_previous_attachment_is_still_authenticated() {
+        let rig = Rig::with_session(1_000, 400).await;
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+        rig.portal
+            .authenticated
+            .lock()
+            .unwrap()
+            .push(CLIENT_MAC.to_string());
+
+        let response = rig.rebind(NEW_MAC, &ticket).await;
+
+        assert_eq!(
+            body_of(response, StatusCode::CONFLICT).await,
+            ATTACHMENT_ACTIVE
+        );
+        assert!(rig.session_at(CLIENT_MAC).await.is_some(), "nothing moved");
+        assert!(rig.session_at(NEW_MAC).await.is_none());
+        assert_eq!(
+            rig.calls(),
+            [format!("probe {CLIENT_MAC}")],
+            "and nothing else was asked"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rebind_proceeds_when_the_gate_cannot_say_whether_the_old_attachment_is_gone() {
+        let rig = Rig::with_session(1_000, 400).await;
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+        rig.portal.unanswerable.store(true, Ordering::SeqCst);
+
+        let response = rig.rebind(NEW_MAC, &ticket).await;
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "failing closed would strand a legitimate rotation"
+        );
+        assert!(rig.session_at(NEW_MAC).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_ticket_whose_session_was_retired_moves_nothing() {
+        let rig = Rig::with_session(1_000, 400).await;
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+        // Retired, and bought again under the same address: a different session.
+        rig.sessions
+            .lock()
+            .await
+            .create_session(CLIENT_MAC, 5_000, "bytes", 3600);
+
+        let response = rig.rebind(NEW_MAC, &ticket).await;
+
+        assert_eq!(
+            body_of(response, StatusCode::FORBIDDEN).await,
+            TICKET_INVALID
+        );
+        assert_eq!(
+            rig.session_at(CLIENT_MAC).await.unwrap().allotment,
+            5_000,
+            "the new session is not the old ticket's to move"
+        );
+        assert!(rig.session_at(NEW_MAC).await.is_none());
+        assert_eq!(
+            rig.calls(),
+            [format!("probe {CLIENT_MAC}"), format!("poll {CLIENT_MAC}")]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rebind_that_cannot_authorize_the_new_attachment_puts_everything_back() {
+        let rig = Rig::with_session(1_000, 400).await;
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+        rig.portal.grant_fails.store(true, Ordering::SeqCst);
+
+        let response = rig.rebind(NEW_MAC, &ticket).await;
+
+        assert_eq!(
+            body_of(response, StatusCode::INTERNAL_SERVER_ERROR).await,
+            REBIND_FAILED
+        );
+        let back = rig.session_at(CLIENT_MAC).await.expect("back where it was");
+        assert_eq!(back.used, 400);
+        assert!(rig.session_at(NEW_MAC).await.is_none());
+        assert!(
+            !rig.calls().iter().any(|call| call.starts_with("revoke")),
+            "the access the customer had is untouched"
+        );
+        let on_disk = SessionManager::load_from_disk(rig.dir.path());
+        assert!(on_disk.get_session(CLIENT_MAC).is_some());
+        assert!(on_disk.get_session(NEW_MAC).is_none());
+
+        // The ticket still names the session, so the rebind can be retried.
+        rig.portal.grant_fails.store(false, Ordering::SeqCst);
+        let response = rig.rebind(NEW_MAC, &ticket).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn a_move_that_cannot_be_saved_is_not_made() {
+        // A file where the directory should be: nothing can be written there,
+        // whoever runs the test.
+        let not_a_dir = tempfile::NamedTempFile::new().unwrap();
+        let rig = Rig::with_session(1_000, 400).await;
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+
+        let response = rig.rebind_dir(NEW_MAC, &ticket, not_a_dir.path()).await;
+
+        assert_eq!(
+            body_of(response, StatusCode::INTERNAL_SERVER_ERROR).await,
+            REBIND_FAILED
+        );
+        assert!(
+            rig.session_at(CLIENT_MAC).await.is_some(),
+            "the record stays where it was saved"
+        );
+        assert!(rig.session_at(NEW_MAC).await.is_none());
+        assert!(
+            !rig.calls().iter().any(|call| call.starts_with("grant")),
+            "no gate is touched for a move that is not made"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_close_of_the_old_gate_that_cannot_be_confirmed_does_not_fail_the_rebind() {
+        let rig = Rig::with_session(1_000, 400).await;
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+        rig.portal.revoke_fails.store(true, Ordering::SeqCst);
+
+        let response = rig.rebind(NEW_MAC, &ticket).await;
+
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the customer has access at the new address"
+        );
+        assert!(rig.session_at(NEW_MAC).await.is_some());
+        assert!(
+            rig.calls().contains(&format!("revoke {CLIENT_MAC}")),
+            "the close was attempted, and its failure reported"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_new_attachment_is_metered_from_where_its_counters_stand() {
+        let rig = Rig::with_session(1_000, 400).await;
+        // The new address has already moved 150 bytes before it was authorized.
+        rig.reading_at(NEW_MAC, 150);
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+
+        rig.rebind(NEW_MAC, &ticket).await;
+
+        let moved = rig.session_at(NEW_MAC).await.unwrap();
+        assert_eq!(moved.attachment_baseline, 150);
+        assert_eq!(moved.used, 400, "the carried total, no more");
+    }
+
+    #[tokio::test]
+    async fn a_higher_live_reading_of_the_old_attachment_is_what_is_carried() {
+        let rig = Rig::with_session(1_000, 400).await;
+        // The monitor's last reading is 400; the gate has since counted 600.
+        rig.reading_at(CLIENT_MAC, 600);
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+
+        let body = body_of(rig.rebind(NEW_MAC, &ticket).await, StatusCode::OK).await;
+
+        assert!(body.contains(r#""usage":"600/1000""#), "{body}");
+        assert_eq!(rig.session_at(NEW_MAC).await.unwrap().carried, 600);
+    }
+
+    #[tokio::test]
     async fn rebind_reads_the_first_json_value_and_ignores_other_fields() {
+        let rig = Rig::new();
+        // Go verifies the ticket as it was sent: one wrapped in spaces does not verify.
         let request =
             r#"{"mac":"02:11:22:33:44:66","ticket":" v1.cGF5bG9hZA.c2ln "} and trailing text"#;
         let answer = body_of(
-            rebind_answer(Some(CLIENT_MAC), request.as_bytes()),
+            rig.rebind_raw(NEW_MAC, request).await,
             StatusCode::FORBIDDEN,
         )
         .await;
@@ -348,6 +1216,7 @@ mod tests {
 
     #[tokio::test]
     async fn rebind_reads_at_most_the_first_8_kib() {
+        let rig = Rig::new();
         // The object closes inside the limit and a long tail follows it: only
         // the first value is read.
         let tailed = format!(
@@ -355,7 +1224,7 @@ mod tests {
             " ".repeat(9000)
         );
         let answer = body_of(
-            rebind_answer(Some(CLIENT_MAC), tailed.as_bytes()),
+            rig.rebind_raw(NEW_MAC, &tailed).await,
             StatusCode::FORBIDDEN,
         )
         .await;
@@ -367,7 +1236,7 @@ mod tests {
             "x".repeat(9000)
         );
         let answer = body_of(
-            rebind_answer(Some(CLIENT_MAC), beyond.as_bytes()),
+            rig.rebind_raw(NEW_MAC, &beyond).await,
             StatusCode::BAD_REQUEST,
         )
         .await;
