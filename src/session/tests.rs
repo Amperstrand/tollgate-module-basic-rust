@@ -1231,7 +1231,9 @@ fn a_moved_session_is_asked_whether_it_can_still_be_delivered() {
         mgr.rebind_move(OLD, NEW, "hndl", None)
             .expect("the record moves"),
     );
-    mgr.revoke_session(NEW);
+    // Nothing revokes a record under an unfinished move: it is the
+    // monitor's to retire. Gone, as after that:
+    mgr.sessions.remove(NEW);
     assert_eq!(
         mgr.rebind_deliverable(NEW, "hndl"),
         RebindDelivery::Ended,
@@ -1532,4 +1534,76 @@ fn a_payment_rolls_back_only_the_record_it_changed() {
     // And removed, when nothing stood before it.
     assert!(mgr.rollback_session(OLD, Some(own), None));
     assert!(mgr.get_session(OLD).is_none());
+}
+
+#[test]
+fn a_record_that_carries_an_unfinished_move_is_not_revoked() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    moved_of(
+        mgr.rebind_move(OLD, NEW, "hndl", None)
+            .expect("the record moves"),
+    );
+    mgr.create_session(ELSEWHERE, 1_000, "bytes", 3600);
+
+    assert!(
+        !mgr.revoke_session(NEW),
+        "two addresses may still be open behind it"
+    );
+    assert_eq!(
+        mgr.get_session(NEW).unwrap().rebind_from.as_deref(),
+        Some(OLD),
+        "and the monitor's is the only hand that retires it"
+    );
+
+    // A record that owes nothing is revoked as before.
+    assert!(mgr.revoke_session(ELSEWHERE));
+    assert!(mgr.get_session(ELSEWHERE).is_none());
+    // And where nothing stands, nothing is.
+    assert!(!mgr.revoke_session(YONDER));
+}
+
+#[test]
+fn a_spent_record_is_replaced_by_a_fresh_one_that_takes_over_its_unfinished_move() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    moved_of(
+        mgr.rebind_move(OLD, NEW, "hndl", None)
+            .expect("the record moves"),
+    );
+    let leftover = mgr.sessions.get_mut(NEW).unwrap();
+    leftover.expiry = now() - 1;
+    leftover.used = 1_000;
+    leftover.applied_grants.insert("ln:old".to_string());
+
+    assert!(mgr.replace_spent(NEW, 7_000, "bytes", "ln:new"));
+
+    let fresh = mgr.get_session(NEW).unwrap();
+    assert_eq!(
+        (fresh.allotment, fresh.used),
+        (7_000, 0),
+        "replaced, not extended"
+    );
+    assert_eq!(
+        fresh.rebind_from.as_deref(),
+        Some(OLD),
+        "the address the move came from is still to be closed"
+    );
+    assert_eq!(
+        fresh.applied_grants,
+        std::collections::HashSet::from(["ln:new".to_string()]),
+        "the leftover's grant id is retired, as a revocation retires it"
+    );
+    assert_eq!(fresh.last_grant_id.as_deref(), Some("ln:new"));
+    assert!(mgr.is_active(NEW));
+    assert!(
+        mgr.has_grant(YONDER, "ln:old"),
+        "the retired id is still recognized as applied"
+    );
+
+    // A live record is not replaced, and where none stands none is made.
+    assert!(!mgr.replace_spent(NEW, 1, "bytes", "ln:again"));
+    assert_eq!(mgr.get_session(NEW).unwrap().allotment, 7_000);
+    assert!(!mgr.replace_spent(YONDER, 1, "bytes", "ln:none"));
+    assert!(mgr.get_session(YONDER).is_none());
 }

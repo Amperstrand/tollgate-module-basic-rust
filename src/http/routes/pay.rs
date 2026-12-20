@@ -15,6 +15,7 @@
 use crate::config;
 use crate::http::AppState;
 use crate::mac_resolver::{get_client_ip, get_mac_address};
+use crate::monitor::open_paid_gate;
 use crate::nostr_event;
 use crate::payment_journal;
 use axum::extract::{ConnectInfo, State};
@@ -336,13 +337,8 @@ pub async fn handle_pay(
                             remaining,
                             "idempotent replay: session already active, returning current grant"
                         );
-                        // An attachment whose move is not finished is
-                        // delivered by the move: nothing is opened here.
-                        let pending = sessions.gate_is_pending(&mac);
                         drop(sessions);
-                        if !pending {
-                            let _ = state.portal.grant_access(&mac).await;
-                        }
+                        let _ = open_paid_gate(&state.sessions, state.portal.as_ref(), &mac).await;
                         return session_granted_event(&state, &mac, remaining);
                     }
                 }
@@ -356,13 +352,8 @@ pub async fn handle_pay(
             let allotment = steps * state.config.step_size;
             let mut sessions = state.sessions.lock().await;
             sessions.create_session(&mac, allotment, &state.config.metric, 3600);
-            // The session just made may have taken over a move that was not
-            // finished at the address: its gate is the move's to open.
-            let pending = sessions.gate_is_pending(&mac);
             drop(sessions);
-            if !pending {
-                let _ = state.portal.grant_access(&mac).await;
-            }
+            let _ = open_paid_gate(&state.sessions, state.portal.as_ref(), &mac).await;
             return session_granted_event(&state, &mac, allotment);
         }
     }
@@ -682,9 +673,6 @@ pub async fn handle_pay(
     // nor anything into its address: the rollback below puts back exactly
     // the record the payment changed.
     let changed = sessions.mark_provisional(&mac);
-    // An attachment whose move is not finished is delivered by the move,
-    // once its metering baseline is on disk: nothing is opened for it here.
-    let gate_is_the_moves = sessions.gate_is_pending(&mac);
     drop(sessions);
 
     // Open the gate to grant network access via ndsctl. Failure rolls the
@@ -693,11 +681,7 @@ pub async fn handle_pay(
     // ambiguous (Codex P1 on #52): the token is spent, the session is
     // rolled back, and reconciliation re-grants on a later attempt/boot
     // instead of stranding it behind a terminal `received`.
-    let opened = if gate_is_the_moves {
-        Ok(())
-    } else {
-        state.portal.grant_access(&mac).await
-    };
+    let opened = open_paid_gate(&state.sessions, state.portal.as_ref(), &mac).await;
     if let Err(e) = opened {
         tracing::warn!(mac = %mac, error = %e, "failed to open gate; rolling session back");
         let _ = payment_journal::append_entry(

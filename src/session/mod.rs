@@ -733,15 +733,58 @@ impl SessionManager {
     }
 
     /// Remove a session by MAC (usage exhaustion / operator removal).
-    /// No-op if the MAC has no session. Retires the session's grant ids
-    /// first — the payment may still be undecided and its id must
+    /// No-op if the MAC has no session, and for a record that carries the
+    /// note of an unfinished move: two addresses may still be open behind
+    /// it, and it is the monitor's to retire once it has closed them. A
+    /// record that is over is replaced without losing the note by
+    /// [`Self::replace_spent`]. Otherwise the session's grant ids are
+    /// retired first — the payment may still be undecided and its id must
     /// outlive the session (same contract as expiry cleanup; Codex P1
     /// on #68, r8: the monitor's usage-revocation path bypassed it).
-    pub fn revoke_session(&mut self, mac: &str) {
-        if let Some(session) = self.sessions.remove(mac) {
-            self.retire_grants(&session);
-            self.remember_expired(mac);
+    /// Says whether there was a record to revoke.
+    pub fn revoke_session(&mut self, mac: &str) -> bool {
+        if self.gate_is_pending(mac) {
+            return false;
         }
+        match self.sessions.remove(mac) {
+            Some(session) => {
+                self.retire_grants(&session);
+                self.remember_expired(mac);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Replace the record at `mac` when it is over, expired or used up, by
+    /// the one an undelivered payment makes again there: fresh, and carrying
+    /// `grant_id`. What [`Self::revoke_session`] retires is retired here,
+    /// and what must outlive the record does: the note of an unfinished move
+    /// at the address passes to the record made in its place, so the address
+    /// the move came from is still closed. Says whether there was a record
+    /// to replace; without one nothing is made.
+    pub fn replace_spent(
+        &mut self,
+        mac: &str,
+        allotment: u64,
+        metric: &str,
+        grant_id: &str,
+    ) -> bool {
+        let over = self.sessions.get(mac).is_some_and(|session| {
+            session.expiry <= now_secs() || session.used >= session.allotment
+        });
+        if !over {
+            return false;
+        }
+        self.remember_expired(mac);
+        self.create_session(mac, allotment, metric, 3600);
+        let record = self
+            .sessions
+            .get_mut(mac)
+            .expect("the record was just made");
+        record.applied_grants.insert(grant_id.to_string());
+        record.last_grant_id = Some(grant_id.to_string());
+        true
     }
 
     /// [`Self::revoke_session`] for the record whose
@@ -753,8 +796,7 @@ impl SessionManager {
         if self.instance_of(mac) != Some(instance) {
             return false;
         }
-        self.revoke_session(mac);
-        true
+        self.revoke_session(mac)
     }
 
     /// Remove all expired sessions. Returns the number removed.

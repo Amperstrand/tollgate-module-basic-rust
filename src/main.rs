@@ -222,22 +222,18 @@ async fn apply_reconciled_grant(
                 .await
                 .grant_address(&entry.mac, &entry.id)
                 .unwrap_or_else(|| entry.mac.clone());
-            // An attachment whose move is not finished is delivered by the
-            // move, once its metering baseline is on disk: nothing is
-            // opened for it here.
-            let pending = state.sessions.lock().await.gate_is_pending(&gate_mac);
-            if !pending {
-                if let Err(e) = state.portal.grant_access(&gate_mac).await {
-                    // A failed gate (re-)open must NOT terminalize: the paid
-                    // customer would stay blocked with recovery closed. Return
-                    // undecided — the durable grant id makes the next pass safe
-                    // (session preserved, only the gate retried). This is the
-                    // reconcile-path half of the gate-pending family (#64) and
-                    // the live path's own contract (gate failure → re-mark,
-                    // never settle).
-                    tracing::warn!(mac = %entry.mac, error = %e, "gate open after payment reconcile failed — staying undecided for retry");
-                    return;
-                }
+            if let Err(e) =
+                monitor::open_paid_gate(&state.sessions, state.portal.as_ref(), &gate_mac).await
+            {
+                // A failed gate (re-)open must NOT terminalize: the paid
+                // customer would stay blocked with recovery closed. Return
+                // undecided — the durable grant id makes the next pass safe
+                // (session preserved, only the gate retried). This is the
+                // reconcile-path half of the gate-pending family (#64) and
+                // the live path's own contract (gate failure → re-mark,
+                // never settle).
+                tracing::warn!(mac = %entry.mac, error = %e, "gate open after payment reconcile failed — staying undecided for retry");
+                return;
             }
             if !entry.gate_opened {
                 // Durably record DELIVERY (Codex P1 on #68, round 15):
@@ -277,13 +273,13 @@ async fn apply_reconciled_grant(
                     return;
                 }
             }
-            // An attachment whose move is not finished is delivered by the
-            // move: nothing is opened for it here.
-            if !sessions.gate_is_pending(&entry.mac) {
-                if let Err(e) = state.portal.grant_access(&entry.mac).await {
-                    tracing::warn!(mac = %entry.mac, error = %e, "gate open for the recreated grant failed; retrying next pass");
-                    return;
-                }
+            // The session lock is not held while the gate is asked.
+            drop(sessions);
+            if let Err(e) =
+                monitor::open_paid_gate(&state.sessions, state.portal.as_ref(), &entry.mac).await
+            {
+                tracing::warn!(mac = %entry.mac, error = %e, "gate open for the recreated grant failed; retrying next pass");
+                return;
             }
             let _ = payment_journal::append_entry(
                 cfg_dir,
@@ -806,11 +802,18 @@ mod tests {
     use std::path::Path;
 
     /// Offline gate double: counts grant_access calls, never fails.
+    type Event = Box<dyn Fn() + Send + Sync>;
+
     struct FakePortal {
         grants: std::sync::Mutex<u32>,
         grant_fails: std::sync::atomic::AtomicBool,
         /// The address of each gate the pass opened, in order.
         granted_at: std::sync::Mutex<Vec<String>>,
+        /// The address of each gate the pass closed, in order.
+        revoked_at: std::sync::Mutex<Vec<String>>,
+        /// What a test wants to happen while a grant is being made for an
+        /// address, each used once.
+        while_granting: std::sync::Mutex<Vec<(String, Event)>>,
     }
 
     impl FakePortal {
@@ -819,7 +822,22 @@ mod tests {
                 grants: std::sync::Mutex::new(0),
                 grant_fails: std::sync::atomic::AtomicBool::new(false),
                 granted_at: std::sync::Mutex::new(Vec::new()),
+                revoked_at: std::sync::Mutex::new(Vec::new()),
+                while_granting: std::sync::Mutex::new(Vec::new()),
             }
+        }
+
+        /// Run `event` the next time a grant is being made for `address`,
+        /// before the gate answers.
+        fn while_granting(
+            &self,
+            address: impl Into<String>,
+            event: impl Fn() + Send + Sync + 'static,
+        ) {
+            self.while_granting
+                .lock()
+                .unwrap()
+                .push((address.into(), Box::new(event)));
         }
     }
 
@@ -836,12 +854,21 @@ mod tests {
             }
             *self.grants.lock().unwrap() += 1;
             self.granted_at.lock().unwrap().push(mac.to_string());
+            let event = {
+                let mut waiting = self.while_granting.lock().unwrap();
+                let at = waiting.iter().position(|(address, _)| address == mac);
+                at.map(|at| waiting.remove(at).1)
+            };
+            if let Some(event) = event {
+                event();
+            }
             Ok(())
         }
         async fn revoke_access(
             &self,
-            _mac: &str,
+            mac: &str,
         ) -> Result<(), tollgate_module_basic_rust::error::AppError> {
+            self.revoked_at.lock().unwrap().push(mac.to_string());
             Ok(())
         }
         async fn poll_usage(
@@ -1648,6 +1675,53 @@ mod tests {
                 .allotment,
             5 * 1000,
             "the payment is not delivered a second time"
+        );
+    }
+
+    /// A rebind can carry a session away from its address while
+    /// reconciliation is opening that address's gate, and closes the old
+    /// gate itself. The gate reconciliation asked for may be opened after
+    /// that close. It is looked at again, and closed, so that no address is
+    /// left open with nobody behind it.
+    #[tokio::test]
+    async fn reconciliation_closes_again_the_gate_it_opened_for_an_address_the_session_has_left() {
+        const ELSEWHERE: &str = "02:11:22:33:44:77";
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let mut sessions = session::SessionManager::new();
+        sessions.create_session(MOVED_TO, 5 * 1000, "bytes", 3600);
+        let bought = sessions.sessions.get_mut(MOVED_TO).unwrap();
+        bought.applied_grants.insert("moved-grant-test".to_string());
+        bought.last_grant_id = Some("moved-grant-test".to_string());
+        bought.ticket_handle = Some("hndl".to_string());
+        let (state, portal) = test_state_with_sessions(&dir, None, sessions);
+        {
+            let sessions = state.sessions.clone();
+            let moved_to = MOVED_TO.to_string();
+            portal.while_granting(MOVED_TO, move || {
+                let mut mgr = sessions.try_lock().unwrap();
+                mgr.rebind_move(&moved_to, ELSEWHERE, "hndl", None)
+                    .expect("the record moves");
+                mgr.sessions.get_mut(ELSEWHERE).unwrap().rebind_from = None;
+            });
+        }
+        let entry = undecided_entry(
+            "moved-grant-test",
+            payment_journal::PaymentPhase::TimeoutUnknown,
+        );
+        let pending = std::sync::Mutex::new(std::collections::HashSet::new());
+
+        apply_reconciled_grant(&state, &dir, &entry, 5, &pending).await;
+
+        assert_eq!(
+            *portal.granted_at.lock().unwrap(),
+            vec![MOVED_TO.to_string()],
+            "the gate the pass asked for was opened"
+        );
+        assert_eq!(
+            *portal.revoked_at.lock().unwrap(),
+            vec![MOVED_TO.to_string()],
+            "and closed again: the session is not there any more"
         );
     }
 }

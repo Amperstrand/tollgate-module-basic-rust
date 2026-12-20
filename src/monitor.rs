@@ -133,6 +133,37 @@ pub(crate) async fn close_vacated_gate(
     }
 }
 
+const PAID_GATE: &str =
+    "closing the gate a payment opened for a session a rebind has since carried away";
+
+/// Open the gate a payment is delivering its session through, and leave it
+/// no wider than that. Says whether the gate could be opened.
+///
+/// An attachment whose move is not finished is delivered by the move, once
+/// its metering baseline is on disk: nothing is opened for it here.
+///
+/// The address is looked up and the gate is asked for with the session lock
+/// released, and a rebind takes no payment lock: a session can be carried
+/// away from the address while its gate is being opened. The rebind closes
+/// the old address itself, but the gate asked for here may be opened after
+/// that close, and an open gate with no session behind it is free access.
+/// So the address is looked at again once the gate is open, and the gate is
+/// closed again when no live session stands there.
+pub async fn open_paid_gate(
+    sessions: &Mutex<SessionManager>,
+    portal: &dyn CaptivePortal,
+    address: &str,
+) -> Result<(), crate::error::AppError> {
+    if sessions.lock().await.gate_is_pending(address) {
+        return Ok(());
+    }
+    portal.grant_access(address).await?;
+    if !sessions.lock().await.occupied(address) {
+        close_vacated_gate(sessions, portal, address, PAID_GATE).await;
+    }
+    Ok(())
+}
+
 /// A move is over without being delivered: its session ran out, and its
 /// record still stands. Nothing is left open for it. A gate is closed at
 /// each end of the move, and the record is dropped once its gates are seen
@@ -1360,5 +1391,101 @@ mod tests {
         // It is an ordinary session now.
         tick(&sessions, &portal).await;
         assert_eq!(mock.calls().len(), 2, "{:?}", mock.calls());
+    }
+
+    /// A payment opens the gate of an attachment whose move is not finished
+    /// nowhere but in the move: opened before its metering baseline is on
+    /// disk, the attachment would take traffic that is nobody's.
+    #[tokio::test]
+    async fn a_payment_opens_nothing_for_an_attachment_whose_move_is_unfinished() {
+        let (_dir, sessions) = unfinished_move();
+        let mock = Arc::new(MockPortal::new());
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        open_paid_gate(&sessions, portal.as_ref(), MOVED_TO)
+            .await
+            .expect("nothing is asked for");
+
+        assert!(mock.calls().is_empty(), "{:?}", mock.calls());
+    }
+
+    /// A rebind carries a session away from its address while a payment is
+    /// opening that address's gate, and closes the old gate itself. The gate
+    /// the payment asked for may be opened after that close. It is looked at
+    /// again, and closed, so that no address is left open with nobody behind
+    /// it. The session, where it is now, is delivered by its own move.
+    #[tokio::test]
+    async fn a_gate_a_payment_opened_for_a_session_a_rebind_carried_away_is_closed_again() {
+        const HERE: &str = "02:11:22:33:44:77";
+        const THERE: &str = "02:11:22:33:44:78";
+        let mut mgr = SessionManager::new();
+        mgr.create_session(HERE, 1_000, "bytes", 3600);
+        let session = mgr.sessions.get_mut(HERE).unwrap();
+        session.ticket_handle = Some("hndl".to_string());
+        session.ticket_expires_at = now_secs() + 3600;
+        let sessions = Arc::new(Mutex::new(mgr));
+        let mock = Arc::new(MockPortal::new());
+        {
+            let sessions = sessions.clone();
+            mock.while_inside(format!("grant {HERE}"), move || {
+                // The rebind: the session is carried to another address,
+                // and this address's gate is closed behind it.
+                let mut mgr = sessions.try_lock().unwrap();
+                mgr.rebind_move(HERE, THERE, "hndl", None)
+                    .expect("the record moves");
+                mgr.sessions.get_mut(THERE).unwrap().rebind_from = None;
+            });
+        }
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        open_paid_gate(&sessions, portal.as_ref(), HERE)
+            .await
+            .expect("the gate opens");
+
+        assert_eq!(
+            mock.calls(),
+            [format!("grant {HERE}"), format!("revoke {HERE}"),],
+            "the address is not left open with nobody behind it"
+        );
+    }
+
+    /// A session that stays where it is keeps the gate its payment opened.
+    #[tokio::test]
+    async fn a_gate_a_payment_opened_for_a_session_that_stays_is_left_open() {
+        const HERE: &str = "02:11:22:33:44:77";
+        let mut mgr = SessionManager::new();
+        mgr.create_session(HERE, 1_000, "bytes", 3600);
+        let sessions = Mutex::new(mgr);
+        let mock = Arc::new(MockPortal::new());
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        open_paid_gate(&sessions, portal.as_ref(), HERE)
+            .await
+            .expect("the gate opens");
+
+        assert_eq!(mock.calls(), [format!("grant {HERE}")]);
+    }
+
+    /// A gate that cannot be opened is the payment's to hear of, and of
+    /// that alone: nothing else is asked for.
+    #[tokio::test]
+    async fn a_payment_whose_gate_cannot_be_opened_hears_of_it_and_of_nothing_else() {
+        const HERE: &str = "02:11:22:33:44:77";
+        let mut mgr = SessionManager::new();
+        mgr.create_session(HERE, 1_000, "bytes", 3600);
+        let sessions = Mutex::new(mgr);
+        let mock = Arc::new(MockPortal::new());
+        mock.set_fail_grant(true);
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        assert!(open_paid_gate(&sessions, portal.as_ref(), HERE)
+            .await
+            .is_err());
+
+        assert!(
+            mock.calls().is_empty(),
+            "nothing else is asked for: {:?}",
+            mock.calls()
+        );
     }
 }

@@ -400,10 +400,12 @@ pub async fn settle_quote(
             // still recognizes the quote as applied (Codex P1 on #68,
             // r17); the terminal forget clears it once durable.
             let prior = sm.snapshot_session(&record.mac);
-            if sm.get_session(&record.mac).is_some() && !sm.is_active(&record.mac) {
-                sm.revoke_session(&record.mac);
+            // A record that is over is replaced by a fresh one, which takes
+            // over the note of an unfinished move at the address; a live
+            // sibling is extended.
+            if !sm.replace_spent(&record.mac, allotment, &metric, &grant_id) {
+                sm.add_allotment(&record.mac, &metric, allotment, 3600, Some(&grant_id));
             }
-            sm.add_allotment(&record.mac, &metric, allotment, 3600, Some(&grant_id));
             if let Err(e) = sm.save_now(sessions_dir) {
                 let changed = sm.instance_of(&record.mac);
                 sm.rollback_session(&record.mac, changed, prior);
@@ -422,13 +424,9 @@ pub async fn settle_quote(
         .await
         .grant_address(&record.mac, &grant_id)
         .unwrap_or_else(|| record.mac.clone());
-    // An attachment whose move is not finished is delivered by the move,
-    // once its metering baseline is on disk: nothing is opened for it here.
-    if !sessions.lock().await.gate_is_pending(&gate_mac) {
-        if let Err(e) = portal.grant_access(&gate_mac).await {
-            tracing::warn!(mac = %gate_mac, error = %e, "gate open failed for paid lightning quote; retrying next tick");
-            return SettleOutcome::GrantFailed;
-        }
+    if let Err(e) = crate::monitor::open_paid_gate(sessions, portal, &gate_mac).await {
+        tracing::warn!(mac = %gate_mac, error = %e, "gate open failed for paid lightning quote; retrying next tick");
+        return SettleOutcome::GrantFailed;
     }
 
     record.session_granted = true;
@@ -534,9 +532,40 @@ mod tests {
     use crate::session::SessionManager;
     use async_trait::async_trait;
 
+    type Event = Box<dyn Fn() + Send + Sync>;
+
     struct FakePortal {
         grant_fails: bool,
         granted: std::sync::Mutex<Vec<String>>,
+        /// The address of each gate closed, in order.
+        revoked: std::sync::Mutex<Vec<String>>,
+        /// What a test wants to happen while a grant is being made for an
+        /// address, each used once.
+        while_granting: std::sync::Mutex<Vec<(String, Event)>>,
+    }
+
+    impl FakePortal {
+        fn new() -> Self {
+            FakePortal {
+                grant_fails: false,
+                granted: std::sync::Mutex::new(Vec::new()),
+                revoked: std::sync::Mutex::new(Vec::new()),
+                while_granting: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        /// Run `event` the next time a grant is being made for `address`,
+        /// before the gate answers.
+        fn while_granting(
+            &self,
+            address: impl Into<String>,
+            event: impl Fn() + Send + Sync + 'static,
+        ) {
+            self.while_granting
+                .lock()
+                .unwrap()
+                .push((address.into(), Box::new(event)));
+        }
     }
 
     #[async_trait]
@@ -547,10 +576,19 @@ mod tests {
                     std::time::Duration::from_secs(1),
                 )));
             }
+            let event = {
+                let mut waiting = self.while_granting.lock().unwrap();
+                let at = waiting.iter().position(|(address, _)| address == mac);
+                at.map(|at| waiting.remove(at).1)
+            };
             self.granted.lock().unwrap().push(mac.to_string());
+            if let Some(event) = event {
+                event();
+            }
             Ok(())
         }
-        async fn revoke_access(&self, _mac: &str) -> Result<(), AppError> {
+        async fn revoke_access(&self, mac: &str) -> Result<(), AppError> {
+            self.revoked.lock().unwrap().push(mac.to_string());
             Ok(())
         }
         async fn poll_usage(&self, _mac: &str) -> Result<(u64, u64), AppError> {
@@ -604,10 +642,7 @@ mod tests {
         let _ = &mut wallet;
 
         let sessions = Mutex::new(SessionManager::new());
-        let portal = FakePortal {
-            grant_fails: false,
-            granted: std::sync::Mutex::new(vec![]),
-        };
+        let portal = FakePortal::new();
         let config = Config::default();
 
         let outcome = settle_quote(
@@ -668,10 +703,7 @@ mod tests {
         // The move finished before the settlement was retried.
         sessions.sessions.get_mut(&moved_to).unwrap().rebind_from = None;
         let sessions = Mutex::new(sessions);
-        let portal = FakePortal {
-            grant_fails: false,
-            granted: std::sync::Mutex::new(vec![]),
-        };
+        let portal = FakePortal::new();
         let config = Config::default();
 
         let outcome = settle_quote(
@@ -712,7 +744,7 @@ mod tests {
         let sessions = Mutex::new(SessionManager::new());
         let portal = FakePortal {
             grant_fails: true,
-            granted: std::sync::Mutex::new(vec![]),
+            ..FakePortal::new()
         };
         let config = Config::default();
 
@@ -741,10 +773,7 @@ mod tests {
         assert!(!rec.session_granted);
 
         let sessions2 = Mutex::new(SessionManager::new());
-        let portal2 = FakePortal {
-            grant_fails: false,
-            granted: std::sync::Mutex::new(vec![]),
-        };
+        let portal2 = FakePortal::new();
         let outcome = settle_quote(
             store.clone(),
             &wallet,
@@ -847,10 +876,7 @@ mod tests {
             .rebind_move(&paid_from, &moved_to, "hndl", None)
             .expect("the record moves");
         let sessions = Mutex::new(sessions);
-        let portal = FakePortal {
-            grant_fails: false,
-            granted: std::sync::Mutex::new(vec![]),
-        };
+        let portal = FakePortal::new();
         let config = Config::default();
 
         let outcome = settle_quote(
@@ -879,5 +905,137 @@ mod tests {
             Some(paid_from.as_str()),
             "and the move is still there for recovery to finish"
         );
+    }
+
+    /// A rebind can carry a session away from its address while settlement
+    /// is opening that address's gate, and closes the old gate itself. The
+    /// gate settlement asked for may be opened after that close. It is
+    /// looked at again, and closed, so that no address is left open with
+    /// nobody behind it.
+    #[tokio::test]
+    async fn settle_closes_again_the_gate_it_opened_for_an_address_the_session_has_left() {
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(QuoteStore::load(dir.path()));
+        let paid_from = record("q1", true).mac;
+        let moved_to = "02:11:22:33:44:66".to_string();
+        let mut paid = record("q1", true);
+        paid.allotment = 1_000;
+        paid.metric = "bytes".to_string();
+        paid.allotment_added = true;
+        store.upsert(paid.clone()).await.unwrap();
+
+        let wallet =
+            crate::wallet::wallet::TollWallet::new([0u8; 64], vec![], dir.path().to_path_buf());
+        // The session the quote bought, still at the address the quote was
+        // paid from when settlement starts.
+        let mut sessions = SessionManager::new();
+        sessions.create_session(&paid_from, 1_000, "bytes", 3600);
+        let bought = sessions.sessions.get_mut(&paid_from).unwrap();
+        bought.applied_grants.insert("ln:q1".to_string());
+        bought.last_grant_id = Some("ln:q1".to_string());
+        bought.ticket_handle = Some("hndl".to_string());
+        let sessions = Arc::new(Mutex::new(sessions));
+        let portal = FakePortal::new();
+        {
+            let sessions = sessions.clone();
+            let moved_to = moved_to.clone();
+            let paid_from = paid_from.clone();
+            portal.while_granting(paid_from.clone(), move || {
+                let mut sm = sessions.try_lock().unwrap();
+                sm.rebind_move(&paid_from, &moved_to, "hndl", None)
+                    .expect("the record moves");
+                sm.sessions.get_mut(&moved_to).unwrap().rebind_from = None;
+            });
+        }
+        let config = Config::default();
+
+        let outcome = settle_quote(
+            store.clone(),
+            &wallet,
+            &sessions,
+            &portal,
+            &config,
+            cfg_dir.path(),
+            store.get("q1").await.unwrap(),
+        )
+        .await;
+
+        assert_eq!(outcome, SettleOutcome::Granted { allotment: 1_000 });
+        assert_eq!(
+            *portal.granted.lock().unwrap(),
+            vec![paid_from.clone()],
+            "the gate settlement asked for was opened"
+        );
+        assert_eq!(
+            *portal.revoked.lock().unwrap(),
+            vec![paid_from.clone()],
+            "and closed again: the session is not there any more"
+        );
+    }
+
+    /// The leftover the recreation of an undelivered grant replaces may be
+    /// an unfinished move whose session has run out. Its note is not dropped
+    /// with it: the record made in its place takes over the closing of the
+    /// old address, and the gate at the new one is the move's to open.
+    #[tokio::test]
+    async fn a_recreated_grant_takes_over_the_unfinished_move_of_the_leftover_it_replaces() {
+        let cfg_dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(QuoteStore::load(dir.path()));
+        let paid_from = record("q1", true).mac;
+        let moved_from = "02:11:22:33:44:55".to_string();
+        let mut paid = record("q1", true);
+        paid.allotment = 1_000;
+        paid.metric = "bytes".to_string();
+        paid.allotment_added = true;
+        store.upsert(paid.clone()).await.unwrap();
+
+        let wallet =
+            crate::wallet::wallet::TollWallet::new([0u8; 64], vec![], dir.path().to_path_buf());
+        // The session the quote bought, moved, and run out before its move
+        // was finished.
+        let mut sessions = SessionManager::new();
+        sessions.create_session(&moved_from, 1_000, "bytes", 3600);
+        sessions
+            .sessions
+            .get_mut(&moved_from)
+            .unwrap()
+            .ticket_handle = Some("hndl".to_string());
+        sessions
+            .rebind_move(&moved_from, &paid_from, "hndl", None)
+            .expect("the record moves");
+        let leftover = sessions.sessions.get_mut(&paid_from).unwrap();
+        leftover.applied_grants.insert("ln:q1".to_string());
+        leftover.last_grant_id = Some("ln:q1".to_string());
+        leftover.expiry = now_secs() - 1;
+        let sessions = Mutex::new(sessions);
+        let portal = FakePortal::new();
+        let config = Config::default();
+
+        let outcome = settle_quote(
+            store.clone(),
+            &wallet,
+            &sessions,
+            &portal,
+            &config,
+            cfg_dir.path(),
+            store.get("q1").await.unwrap(),
+        )
+        .await;
+
+        assert_eq!(outcome, SettleOutcome::Granted { allotment: 1_000 });
+        assert!(
+            portal.granted.lock().unwrap().is_empty(),
+            "the gate is the move's to open"
+        );
+        let sessions = sessions.lock().await;
+        let fresh = sessions.get_session(&paid_from).unwrap();
+        assert_eq!(
+            (fresh.allotment, fresh.used, fresh.rebind_from.as_deref(),),
+            (1_000, 0, Some(moved_from.as_str())),
+            "a fresh record, carrying the note of the move it replaced"
+        );
+        assert!(sessions.is_active(&paid_from));
     }
 }
