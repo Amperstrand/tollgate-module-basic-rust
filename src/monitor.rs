@@ -172,12 +172,11 @@ async fn run_tick(
                         continue;
                     }
                 };
-                let saved = {
+                let established = {
                     let mut mgr = sessions.lock().await;
-                    mgr.set_attachment_baseline(mac, reading);
-                    mgr.save_now(config_dir)
+                    mgr.establish_attachment_baseline(mac, reading, config_dir)
                 };
-                if let Err(e) = saved {
+                if let Err(e) = established {
                     tracing::warn!(
                         mac = %mac,
                         error = %e,
@@ -204,6 +203,36 @@ async fn run_tick(
                     error = %e,
                     "finishing an interrupted rebind: could not open the new address, retrying next tick"
                 );
+                continue;
+            }
+            // The session may have run out while the gate was being asked.
+            // Nothing is left open for a session that is over: the address
+            // just opened is closed again, and so is the one the move came
+            // from, and the move is retired.
+            let live = sessions
+                .lock()
+                .await
+                .get_session(mac)
+                .is_some_and(|session| session.expiry > now_secs());
+            if !live {
+                if let Err(e) = portal.revoke_access(mac).await {
+                    tracing::error!(
+                        mac = %mac,
+                        error = %e,
+                        "finishing an interrupted rebind: the session ran out as its new address was being opened, and that address could NOT be confirmed closed"
+                    );
+                }
+                if from != mac {
+                    if let Err(e) = portal.revoke_access(from).await {
+                        tracing::error!(
+                            mac = %mac,
+                            previous = %from,
+                            error = %e,
+                            "finishing an interrupted rebind: the session ran out as its new address was being opened, and its previous address could NOT be confirmed closed"
+                        );
+                    }
+                }
+                sessions.lock().await.retire_ended_move(mac);
                 continue;
             }
             if from != mac {
@@ -332,6 +361,8 @@ mod tests {
         fail_grant: StdMutex<bool>,
         /// What the gate was asked, in order.
         calls: StdMutex<Vec<String>>,
+        /// What a test wants to happen while the gate is being opened.
+        when_granting: StdMutex<Option<Box<dyn Fn() + Send + Sync>>>,
     }
 
     impl MockPortal {
@@ -343,7 +374,12 @@ mod tests {
                 fail_poll: StdMutex::new(false),
                 fail_grant: StdMutex::new(false),
                 calls: StdMutex::new(Vec::new()),
+                when_granting: StdMutex::new(None),
             }
+        }
+
+        fn while_opening(&self, event: impl Fn() + Send + Sync + 'static) {
+            *self.when_granting.lock().unwrap() = Some(Box::new(event));
         }
 
         fn set_usage(&self, mac: &str, bytes: u64) {
@@ -381,6 +417,10 @@ mod tests {
                 return Err(crate::error::AppError::Internal(
                     "mock grant failure".to_string(),
                 ));
+            }
+            let event = self.when_granting.lock().unwrap().take();
+            if let Some(event) = event {
+                event();
             }
             self.granted.lock().unwrap().push(mac.to_string());
             self.calls.lock().unwrap().push(format!("grant {mac}"));
@@ -881,7 +921,7 @@ mod tests {
 
     #[tokio::test]
     async fn finishing_a_move_opens_nothing_until_a_new_baseline_is_saved() {
-        let (_dir, sessions) = unfinished_move();
+        let (dir, sessions) = unfinished_move();
         let mock = Arc::new(MockPortal::new());
         let portal: Arc<dyn CaptivePortal> = mock.clone();
         let tickets = Mutex::new(TicketState::new());
@@ -896,5 +936,73 @@ mod tests {
             mock.calls()
         );
         assert_eq!(note_of(&sessions).await.as_deref(), Some(MOVED_FROM));
+        assert_eq!(
+            sessions
+                .lock()
+                .await
+                .get_session(MOVED_TO)
+                .unwrap()
+                .attachment_baseline,
+            None,
+            "a baseline that did not reach the disk is not kept as one"
+        );
+
+        // Where it can be saved, it is, before anything is opened.
+        run_tick(&sessions, &portal, &tickets, dir.path()).await;
+
+        assert_eq!(
+            mock.calls(),
+            [format!("grant {MOVED_TO}"), format!("revoke {MOVED_FROM}"),]
+        );
+        assert_eq!(note_of(&sessions).await, None);
+        let baseline = sessions
+            .lock()
+            .await
+            .get_session(MOVED_TO)
+            .unwrap()
+            .attachment_baseline;
+        assert_eq!(baseline, Some(0), "the reading taken this time");
+        let on_disk = SessionManager::load_from_disk(dir.path());
+        assert_eq!(
+            on_disk.get_session(MOVED_TO).unwrap().attachment_baseline,
+            Some(0),
+            "and it is on disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_move_whose_session_runs_out_as_recovery_opens_its_new_address_gets_it_closed_again()
+    {
+        let (_dir, sessions) = unfinished_move();
+        let mock = Arc::new(MockPortal::new());
+        {
+            let sessions = sessions.clone();
+            mock.while_opening(move || {
+                sessions
+                    .try_lock()
+                    .unwrap()
+                    .sessions
+                    .get_mut(MOVED_TO)
+                    .unwrap()
+                    .expiry = 1;
+            });
+        }
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        tick(&sessions, &portal).await;
+
+        assert_eq!(
+            mock.calls(),
+            [
+                format!("grant {MOVED_TO}"),
+                format!("revoke {MOVED_TO}"),
+                format!("revoke {MOVED_FROM}"),
+            ],
+            "the address that was just opened is closed again, and so is the one the move came from"
+        );
+        assert!(
+            sessions.lock().await.get_session(MOVED_TO).is_none(),
+            "and the record goes"
+        );
     }
 }

@@ -821,6 +821,35 @@ impl SessionManager {
         }
     }
 
+    /// Establish an attachment's baseline and save it, before anything is
+    /// opened for the attachment. Nothing is opened until the baseline is on
+    /// disk, so that a recovery can tell a baseline it established from one
+    /// it has yet to read. When the record cannot be saved the baseline is
+    /// not established: the record is left exactly as it was, so that the
+    /// next attempt does not take a baseline in memory for one on disk.
+    pub fn establish_attachment_baseline(
+        &mut self,
+        mac: &str,
+        reading: u64,
+        dir: &Path,
+    ) -> io::Result<()> {
+        let before = self
+            .sessions
+            .get(mac)
+            .map(|session| (session.attachment_baseline, session.used));
+        self.set_attachment_baseline(mac, reading);
+        let saved = self.save_now(dir);
+        if saved.is_err() {
+            if let Some((baseline, used)) = before {
+                if let Some(session) = self.sessions.get_mut(mac) {
+                    session.attachment_baseline = baseline;
+                    session.used = used;
+                }
+            }
+        }
+        saved
+    }
+
     /// Whether the session a rebind moved to `mac` may still be delivered
     /// there under the ticket `handle` ([`RebindDelivery`]).
     pub fn rebind_deliverable(&self, mac: &str, handle: &str) -> RebindDelivery {

@@ -19,7 +19,7 @@
 
 use crate::http::AppState;
 use crate::portal::CaptivePortal;
-use crate::session::ticket::{new_handle, TicketState};
+use crate::session::ticket::{new_handle, Attachment, TicketState};
 use crate::session::{
     CustomerSession, MovedSession, RebindDelivery, RebindMove, RebindRefusal, SessionManager,
 };
@@ -287,44 +287,37 @@ async fn rebind_session(
 
     // The new attachment is metered against its own baseline: what its
     // counters read before it was delivered is not the customer's. The
-    // baseline is saved before anything is opened, with the move still
-    // marked unfinished, so that a recovery never reads it again over traffic
-    // the customer has since used. When the gate cannot report the counters
-    // the move is left unfinished here, and the monitor reads and saves the
-    // baseline, then finishes the move, on its next tick.
-    let mut baseline_set = moved.moved.metric != "bytes";
-    if !baseline_set {
-        match portal.poll_usage(mac).await {
-            Ok((reading, _)) => {
-                let saved = {
-                    let mut sessions = sessions.lock().await;
-                    sessions.set_attachment_baseline(mac, reading);
-                    sessions.save_now(config_dir)
-                };
-                if let Err(error) = saved {
-                    tracing::error!(
-                        mac,
-                        previous,
-                        error = %error,
-                        "Session rebind failed: the new attachment's metering baseline could not be saved"
-                    );
-                    undo_move(sessions, config_dir, moved).await;
-                    if let Some(attachment) = attachment_before {
-                        tickets.restore_attachment(attachment);
-                    }
-                    return refuse(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "rebind-failed",
-                        "could not rebind the session",
-                    );
-                }
-                baseline_set = true;
+    // baseline is read and saved before anything is opened, with the move
+    // still marked unfinished, so that a recovery never reads it again over
+    // traffic the customer has since used. Until it is on disk nothing is
+    // delivered: a move whose address cannot be metered is put back whole,
+    // and the rebind can be retried.
+    if moved.moved.metric == "bytes" {
+        let reading = match portal.poll_usage(mac).await {
+            Ok((reading, _)) => reading,
+            Err(error) => {
+                tracing::error!(
+                    mac,
+                    previous,
+                    error = %error,
+                    "Session rebind failed: could not read the new attachment's counters, so nothing delivered there could be metered"
+                );
+                return fail_move(sessions, &mut tickets, config_dir, moved, attachment_before)
+                    .await;
             }
-            Err(error) => tracing::warn!(
+        };
+        let established = {
+            let mut sessions = sessions.lock().await;
+            sessions.establish_attachment_baseline(mac, reading, config_dir)
+        };
+        if let Err(error) = established {
+            tracing::error!(
                 mac,
+                previous,
                 error = %error,
-                "session rebind: could not read the new attachment's counters; its metering baseline is left for the monitor to establish"
-            ),
+                "Session rebind failed: the new attachment's metering baseline could not be saved"
+            );
+            return fail_move(sessions, &mut tickets, config_dir, moved, attachment_before).await;
         }
     }
 
@@ -347,15 +340,7 @@ async fn rebind_session(
                 previous,
                 "Session rebind: a purchase took the new address meanwhile, and the session is put back"
             );
-            undo_move(sessions, config_dir, moved).await;
-            if let Some(attachment) = attachment_before {
-                tickets.restore_attachment(attachment);
-            }
-            return refuse(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "rebind-failed",
-                "could not rebind the session",
-            );
+            return fail_move(sessions, &mut tickets, config_dir, moved, attachment_before).await;
         }
         RebindDelivery::Ended => {
             // The session ran out, or was revoked, since the move. The gate
@@ -383,15 +368,7 @@ async fn rebind_session(
             error = %error,
             "Session rebind failed: could not authorize the new attachment"
         );
-        undo_move(sessions, config_dir, moved).await;
-        if let Some(attachment) = attachment_before {
-            tickets.restore_attachment(attachment);
-        }
-        return refuse(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "rebind-failed",
-            "could not rebind the session",
-        );
+        return fail_move(sessions, &mut tickets, config_dir, moved, attachment_before).await;
     }
     // Make before break: only now is the previous attachment's gate torn
     // down. Left open, it would be an open, unmetered gate on an address the
@@ -431,7 +408,7 @@ async fn rebind_session(
     // monitor's next flush writes that. Until then a crash merely has the
     // monitor redo an open and a close that were already done, and keep the
     // baseline the record already has.
-    if baseline_set {
+    {
         let mut sessions = sessions.lock().await;
         sessions.rebind_gates_attempted(mac);
         if let Err(error) = sessions.save_to_disk(config_dir) {
@@ -451,18 +428,34 @@ async fn rebind_session(
     )
 }
 
-/// Put everything back after a rebind moved the record and then could not go
-/// on: the customer keeps the access they already had, the ticket stays
-/// valid, and the rebind can simply be retried.
-async fn undo_move(sessions: &Mutex<SessionManager>, config_dir: &Path, moved: Box<MovedSession>) {
-    let mut sessions = sessions.lock().await;
-    sessions.rebind_roll_back(moved);
-    if let Err(error) = sessions.save_now(config_dir) {
-        tracing::error!(
-            error = %error,
-            "session rebind: could not save the record after putting it back"
-        );
+/// Put the rebind back whole after it moved the record and then could not go
+/// on, and answer it as failed: the customer keeps the access they already
+/// had, the ticket stays valid, and the rebind can simply be retried.
+async fn fail_move(
+    sessions: &Mutex<SessionManager>,
+    tickets: &mut tokio::sync::MutexGuard<'_, TicketState>,
+    config_dir: &Path,
+    moved: Box<MovedSession>,
+    attachment_before: Option<Attachment>,
+) -> Response {
+    {
+        let mut sessions = sessions.lock().await;
+        sessions.rebind_roll_back(moved);
+        if let Err(error) = sessions.save_now(config_dir) {
+            tracing::error!(
+                error = %error,
+                "session rebind: could not save the record after putting it back"
+            );
+        }
     }
+    if let Some(attachment) = attachment_before {
+        tickets.restore_attachment(attachment);
+    }
+    refuse(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "rebind-failed",
+        "could not rebind the session",
+    )
 }
 
 /// The answer to a rebind whose session ended while the rebind was being
@@ -1523,43 +1516,48 @@ mod tests {
     }
 
     /// The baseline is what keeps traffic that is not the customer's off the
-    /// moved session. A move is called finished only with it: when the gate
-    /// cannot report the new address's counters the record keeps saying the
-    /// move is unfinished, on disk too, and the monitor reads the baseline
-    /// and finishes the move on its next tick.
+    /// moved session, and nothing is delivered until it is on disk. When the
+    /// gate cannot report the new address's counters, nothing is opened
+    /// there: a later reading would count the customer's own traffic as if
+    /// it came before the attachment, and until then the address would be
+    /// unmetered. The move is put back whole, and the same ticket moves the
+    /// session once the gate can report.
     #[tokio::test]
-    async fn a_rebind_whose_new_counters_cannot_be_read_leaves_the_move_unfinished() {
+    async fn a_rebind_whose_new_counters_cannot_be_read_puts_the_session_back() {
         let rig = Rig::with_session(1_000, 400).await;
         let ticket = rig.ticket_for(CLIENT_MAC).await;
         rig.portal.poll_fails.store(true, Ordering::SeqCst);
 
         let response = rig.rebind(NEW_MAC, &ticket).await;
 
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            body_of(response, StatusCode::INTERNAL_SERVER_ERROR).await,
+            REBIND_FAILED
+        );
+        assert!(
+            !rig.calls().iter().any(|call| call.starts_with("grant")),
+            "nothing is opened for an address whose counters cannot be read: {:?}",
+            rig.calls()
+        );
+        let back = rig
+            .session_at(CLIENT_MAC)
+            .await
+            .expect("back where it stood");
+        assert_eq!((back.allotment, back.used), (1_000, 400));
+        assert_eq!(back.attachment_baseline, None);
+        assert_eq!(
+            back.rebind_from, None,
+            "and it carries no note of a move to finish"
+        );
+        assert!(rig.session_at(NEW_MAC).await.is_none());
+
+        rig.portal.poll_fails.store(false, Ordering::SeqCst);
+        let response = rig.rebind(NEW_MAC, &ticket).await;
         assert_eq!(
             response.status(),
             StatusCode::OK,
-            "the gate is open, so the customer has access"
-        );
-        assert_eq!(
-            body_of(response, StatusCode::OK).await,
-            format!(r#"{{"status":1,"mac":"{NEW_MAC}","usage":"400/1000"}}"#)
-        );
-        let moved = rig.session_at(NEW_MAC).await.unwrap();
-        assert_eq!(moved.attachment_baseline, None, "nothing was read");
-        assert_eq!(
-            moved.rebind_from.as_deref(),
-            Some(CLIENT_MAC),
-            "and the move says it is not finished"
-        );
-        {
-            let sessions = rig.sessions.lock().await;
-            sessions.flush_if_dirty(rig.dir.path()).unwrap();
-        }
-        let on_disk = SessionManager::load_from_disk(rig.dir.path());
-        assert_eq!(
-            on_disk.get_session(NEW_MAC).unwrap().rebind_from.as_deref(),
-            Some(CLIENT_MAC),
-            "on disk too: the file never says finished about a move whose baseline it does not have"
+            "the ticket still names the session, so the rebind can be retried"
         );
     }
 
