@@ -349,6 +349,7 @@ fn cleanup_expired_records_history_for_session_state() {
             ticket_handle: None,
             ticket_expires_at: 0,
             rebind_from: None,
+            instance: next_instance(),
         },
     );
     assert_eq!(mgr.cleanup_expired(), 1);
@@ -1232,4 +1233,112 @@ fn a_moved_session_is_asked_whether_it_can_still_be_delivered() {
         RebindDelivery::Ended,
         "nothing stands there"
     );
+}
+
+#[test]
+fn an_ended_move_retires_its_grant_ids_as_any_other_removed_record_does() {
+    fn moved_with_a_payment(retired_by: &str) -> SessionManager {
+        let mut mgr = SessionManager::new();
+        ticketed(&mut mgr, OLD, 1_000, "bytes");
+        let session = mgr.sessions.get_mut(OLD).unwrap();
+        session.applied_grants.insert("ln:paid".to_string());
+        session.last_grant_id = Some("ln:paid".to_string());
+        moved_of(
+            mgr.rebind_move(OLD, NEW, "hndl", None)
+                .expect("the record moves"),
+        );
+        mgr.sessions.get_mut(NEW).unwrap().expiry = now() - 1;
+        match retired_by {
+            "ended move" => mgr.retire_ended_move(NEW),
+            "expired sweep" => {
+                mgr.rebind_gates_attempted(NEW);
+                mgr.cleanup_expired();
+            }
+            other => panic!("unknown path {other}"),
+        }
+        mgr
+    }
+
+    let retired = moved_with_a_payment("ended move");
+    let swept = moved_with_a_payment("expired sweep");
+    assert!(retired.get_session(NEW).is_none(), "the record goes");
+    for address in [OLD, NEW] {
+        assert_eq!(
+            retired.has_grant(address, "ln:paid"),
+            swept.has_grant(address, "ln:paid"),
+            "at {address}"
+        );
+        assert!(
+            retired.has_grant(address, "ln:paid"),
+            "at {address}: a settlement retried now must not deliver the payment a second time"
+        );
+    }
+}
+
+#[test]
+fn a_reading_or_a_removal_reaches_the_record_it_was_meant_for_and_no_other() {
+    let mut mgr = SessionManager::new();
+    mgr.create_session(OLD, 1_000, "bytes", 3600);
+    let first = mgr.instance_of(OLD).expect("a record stands there");
+
+    assert!(mgr.update_usage_if(OLD, first, 300));
+    assert_eq!(mgr.get_session(OLD).unwrap().used, 300);
+
+    // A purchase replaces the record. What was found out about the first is
+    // not done to the second.
+    mgr.create_session(OLD, 1_000, "bytes", 3600);
+    let second = mgr.instance_of(OLD).unwrap();
+    assert_ne!(first, second);
+    assert!(
+        !mgr.update_usage_if(OLD, first, 900),
+        "a reading of the record that was replaced"
+    );
+    assert_eq!(
+        mgr.get_session(OLD).unwrap().used,
+        0,
+        "is not written to the one that replaced it"
+    );
+    assert!(
+        !mgr.revoke_session_if(OLD, first),
+        "and the first running out does not revoke it"
+    );
+    assert!(mgr.get_session(OLD).is_some());
+
+    assert!(mgr.update_usage_if(OLD, second, 700));
+    assert_eq!(mgr.get_session(OLD).unwrap().used, 700);
+    assert!(mgr.revoke_session_if(OLD, second));
+    assert!(mgr.get_session(OLD).is_none());
+    assert!(!mgr.revoke_session_if(OLD, second), "and nothing else");
+}
+
+#[test]
+fn a_record_keeps_its_identity_through_a_move_and_an_address_gets_a_new_one() {
+    let mut mgr = SessionManager::new();
+    ticketed(&mut mgr, OLD, 1_000, "bytes");
+    let before = mgr.instance_of(OLD).unwrap();
+    moved_of(
+        mgr.rebind_move(OLD, NEW, "hndl", None)
+            .expect("the record moves"),
+    );
+    assert_eq!(
+        mgr.instance_of(NEW),
+        Some(before),
+        "the same session elsewhere"
+    );
+    assert_eq!(mgr.instance_of(OLD), None);
+
+    mgr.create_session(OLD, 1_000, "bytes", 3600);
+    assert_ne!(
+        mgr.instance_of(OLD),
+        Some(before),
+        "a session bought at the address it left is another session"
+    );
+
+    mgr.sessions.get_mut(NEW).unwrap().expiry = now() - 1;
+    assert!(
+        !mgr.occupied(NEW),
+        "a session that has run out holds no address"
+    );
+    assert!(mgr.occupied(OLD));
+    assert!(!mgr.occupied("aa:bb:cc:00:00:99"));
 }

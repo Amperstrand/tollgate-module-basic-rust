@@ -72,6 +72,99 @@ impl Monitor {
     }
 }
 
+/// What stands at an address as far as the move of one record is concerned.
+/// A purchase can replace the record while a gate is being asked, since no
+/// session lock is held then, so each step asks again before the next.
+#[derive(Debug, PartialEq, Eq)]
+enum Standing {
+    /// The moved record, and its session has not run out.
+    Ours,
+    /// The moved record, and its session has run out.
+    Ended,
+    /// Another session's record, or nothing: a purchase took the address.
+    Taken,
+}
+
+async fn standing(sessions: &Mutex<SessionManager>, mac: &str, instance: u64) -> Standing {
+    match sessions.lock().await.get_session(mac) {
+        Some(session) if session.instance == instance && session.expiry > now_secs() => {
+            Standing::Ours
+        }
+        Some(session) if session.instance == instance => Standing::Ended,
+        _ => Standing::Taken,
+    }
+}
+
+/// One move a dead process left unfinished, as it stood when the tick began.
+struct InterruptedMove {
+    mac: String,
+    from: String,
+    metric: String,
+    instance: u64,
+}
+
+const ENDING: &str = "retiring a move that was not delivered";
+const FINISHING: &str = "finishing an interrupted rebind";
+const EXHAUSTED: &str = "closing the gate of a session whose allotment is used up";
+
+/// Close the gate at an address a session has left, or run out at, and say
+/// so in the log when it cannot be confirmed closed.
+///
+/// Purchases do not take the ticket lock, and no session lock is held while
+/// a gate is asked: a session can be bought at the address while the move
+/// that left it is still working on gates. A live session standing there
+/// owns the gate now, and it is left alone. One that is bought while the
+/// gate is being closed has it opened again: the close would otherwise have
+/// taken the gate it had just been given.
+pub(crate) async fn close_vacated_gate(
+    sessions: &Mutex<SessionManager>,
+    portal: &dyn CaptivePortal,
+    address: &str,
+    context: &str,
+) {
+    if sessions.lock().await.occupied(address) {
+        return;
+    }
+    if let Err(e) = portal.revoke_access(address).await {
+        tracing::error!(
+            address = %address,
+            error = %e,
+            "{context}: could NOT confirm the address's gate is closed: it must be deauthorized by hand"
+        );
+    }
+    if sessions.lock().await.occupied(address) {
+        if let Err(e) = portal.grant_access(address).await {
+            tracing::error!(
+                address = %address,
+                error = %e,
+                "{context}: a session was bought at the address as its gate was being closed, and the gate could NOT be opened again"
+            );
+        }
+    }
+}
+
+/// A move is over without being delivered: its session ran out, and its
+/// record still stands (`record_stands`), or a purchase took the new address
+/// and replaced the record. Nothing is left open for it. At the address the
+/// record still stands at, that record is dropped once its gate is seen to.
+async fn drop_move(
+    sessions: &Mutex<SessionManager>,
+    portal: &dyn CaptivePortal,
+    mac: &str,
+    from: &str,
+    record_stands: bool,
+) {
+    if record_stands {
+        close_vacated_gate(sessions, portal, mac, ENDING).await;
+    }
+    if from != mac {
+        close_vacated_gate(sessions, portal, from, ENDING).await;
+    }
+    if record_stands {
+        sessions.lock().await.retire_ended_move(mac);
+    }
+}
+
 struct SessionSnapshot {
     mac: String,
     metric: String,
@@ -79,6 +172,9 @@ struct SessionSnapshot {
     granted_at: u64,
     carried: u64,
     attachment_baseline: u64,
+    /// Which record the reading is for: it is applied only while that
+    /// record still stands at the address.
+    instance: u64,
 }
 
 async fn run_tick(
@@ -95,6 +191,12 @@ async fn run_tick(
     // what a process that died mid-move leaves behind. Without that, the
     // monitor could finish a live rebind's gates and then watch that rebind
     // fail and put the session back, leaving an open gate with no session.
+    //
+    // Purchases do not take that lock, and no session lock is held while a
+    // gate is being asked: a session can be bought at either end of a move
+    // while its gates are being worked on. So no gate is closed on an address
+    // without asking first who stands there, and a record is acted on only
+    // while it is still the one the work was started for.
     let mut finished: Vec<String> = Vec::new();
     {
         let _rebinds = tickets.lock().await;
@@ -114,41 +216,30 @@ async fn run_tick(
                 .collect()
         };
         for (mac, from) in &ended {
-            if let Err(e) = portal.revoke_access(mac).await {
-                tracing::error!(
-                    mac = %mac,
-                    error = %e,
-                    "a rebind's session ran out before the move was finished, and its new address could NOT be confirmed closed"
-                );
-            }
-            if from != mac {
-                if let Err(e) = portal.revoke_access(from).await {
-                    tracing::error!(
-                        mac = %mac,
-                        previous = %from,
-                        error = %e,
-                        "a rebind's session ran out before the move was finished, and its previous address could NOT be confirmed closed"
-                    );
-                }
-            }
-            sessions.lock().await.retire_ended_move(mac);
+            drop_move(sessions, portal.as_ref(), mac, from, true).await;
         }
 
-        let unfinished: Vec<(String, String, String)> = {
+        let unfinished: Vec<InterruptedMove> = {
             let mgr = sessions.lock().await;
             mgr.sessions
                 .iter()
                 .filter(|(_, session)| session.expiry > now && session.rebind_from.is_some())
-                .map(|(mac, session)| {
-                    (
-                        mac.clone(),
-                        session.rebind_from.clone().unwrap_or_default(),
-                        session.metric.clone(),
-                    )
+                .map(|(mac, session)| InterruptedMove {
+                    mac: mac.clone(),
+                    from: session.rebind_from.clone().unwrap_or_default(),
+                    metric: session.metric.clone(),
+                    instance: session.instance,
                 })
                 .collect()
         };
-        for (mac, from, metric) in &unfinished {
+        for entry in &unfinished {
+            let InterruptedMove {
+                mac,
+                from,
+                metric,
+                instance,
+            } = entry;
+
             // The baseline first: what the new address's counters read
             // before it was delivered is not the customer's. One already on
             // the record is kept: it was saved before the address was
@@ -174,7 +265,7 @@ async fn run_tick(
                 };
                 let established = {
                     let mut mgr = sessions.lock().await;
-                    mgr.establish_attachment_baseline(mac, reading, config_dir)
+                    mgr.establish_attachment_baseline(mac, *instance, reading, config_dir)
                 };
                 if let Err(e) = established {
                     tracing::warn!(
@@ -186,14 +277,18 @@ async fn run_tick(
                 }
             }
 
-            // The session may have run out while the gate was being asked.
-            // Nothing is opened for a session that is over.
-            let live = sessions
-                .lock()
-                .await
-                .get_session(mac)
-                .is_some_and(|session| session.expiry > now_secs());
-            if !live {
+            // Nothing is opened for a session that has run out since, or
+            // that a purchase has replaced at the new address.
+            let before = standing(sessions, mac, *instance).await;
+            if before != Standing::Ours {
+                drop_move(
+                    sessions,
+                    portal.as_ref(),
+                    mac,
+                    from,
+                    before == Standing::Ended,
+                )
+                .await;
                 continue;
             }
 
@@ -205,45 +300,25 @@ async fn run_tick(
                 );
                 continue;
             }
-            // The session may have run out while the gate was being asked.
-            // Nothing is left open for a session that is over: the address
-            // just opened is closed again, and so is the one the move came
-            // from, and the move is retired.
-            let live = sessions
-                .lock()
-                .await
-                .get_session(mac)
-                .is_some_and(|session| session.expiry > now_secs());
-            if !live {
-                if let Err(e) = portal.revoke_access(mac).await {
-                    tracing::error!(
-                        mac = %mac,
-                        error = %e,
-                        "finishing an interrupted rebind: the session ran out as its new address was being opened, and that address could NOT be confirmed closed"
-                    );
-                }
-                if from != mac {
-                    if let Err(e) = portal.revoke_access(from).await {
-                        tracing::error!(
-                            mac = %mac,
-                            previous = %from,
-                            error = %e,
-                            "finishing an interrupted rebind: the session ran out as its new address was being opened, and its previous address could NOT be confirmed closed"
-                        );
-                    }
-                }
-                sessions.lock().await.retire_ended_move(mac);
+
+            // The session may have run out while its new address was being
+            // opened, or a purchase may have taken the address and replaced
+            // the record. In both cases the gate just opened is that
+            // purchase's own or nobody's, and is never left as this move's.
+            let after = standing(sessions, mac, *instance).await;
+            if after != Standing::Ours {
+                drop_move(
+                    sessions,
+                    portal.as_ref(),
+                    mac,
+                    from,
+                    after == Standing::Ended,
+                )
+                .await;
                 continue;
             }
             if from != mac {
-                if let Err(e) = portal.revoke_access(from).await {
-                    tracing::error!(
-                        mac = %mac,
-                        previous = %from,
-                        error = %e,
-                        "finishing an interrupted rebind: the session is open at its new address, but could NOT confirm the previous one is closed"
-                    );
-                }
+                close_vacated_gate(sessions, portal.as_ref(), from, FINISHING).await;
             }
             sessions.lock().await.rebind_gates_attempted(mac);
             finished.push(mac.clone());
@@ -274,12 +349,13 @@ async fn run_tick(
                 granted_at: s.granted_at,
                 carried: s.carried,
                 attachment_baseline: s.attachment_baseline.unwrap_or(0),
+                instance: s.instance,
             })
             .collect()
     };
 
-    let mut updates: Vec<(String, u64)> = Vec::new();
-    let mut to_revoke: Vec<String> = Vec::new();
+    let mut updates: Vec<(String, u64, u64)> = Vec::new();
+    let mut to_revoke: Vec<(String, u64)> = Vec::new();
 
     for snap in &snapshots {
         if snap.metric == "bytes" {
@@ -300,29 +376,43 @@ async fn run_tick(
                 }
             };
             let used = snap.carried + reading.saturating_sub(snap.attachment_baseline);
-            updates.push((snap.mac.clone(), reading));
+            updates.push((snap.mac.clone(), snap.instance, reading));
             if used >= snap.allotment {
-                to_revoke.push(snap.mac.clone());
+                to_revoke.push((snap.mac.clone(), snap.instance));
             }
         } else if is_time_metric(&snap.metric) {
             let elapsed_ms = now.saturating_sub(snap.granted_at) * 1000;
-            updates.push((snap.mac.clone(), elapsed_ms));
+            updates.push((snap.mac.clone(), snap.instance, elapsed_ms));
             if elapsed_ms >= snap.allotment {
-                to_revoke.push(snap.mac.clone());
+                to_revoke.push((snap.mac.clone(), snap.instance));
             }
         }
     }
 
+    // Applied under the lock, and only to the record each reading was taken
+    // for: metering runs outside the ticket lock, so a rebind or a purchase
+    // can have put another session at an address while its gate was being
+    // asked. What was found out about the session that left is not done to
+    // the one that came: a reading that used up the allotment of a session a
+    // rebind has since displaced must not revoke the session moved there in
+    // its place, nor close its gate.
+    let mut revoked: Vec<String> = Vec::new();
     {
         let mut mgr = sessions.lock().await;
-        for (mac, used) in &updates {
-            mgr.update_usage(mac, *used);
+        let mut touched = false;
+        for (mac, instance, reading) in &updates {
+            if mgr.update_usage_if(mac, *instance, *reading) {
+                touched = true;
+            }
         }
-        for mac in &to_revoke {
-            mgr.revoke_session(mac);
+        for (mac, instance) in &to_revoke {
+            if mgr.revoke_session_if(mac, *instance) {
+                revoked.push(mac.clone());
+                touched = true;
+            }
         }
         mgr.cleanup_expired();
-        if !updates.is_empty() || !to_revoke.is_empty() {
+        if touched {
             if let Err(e) = mgr.save_to_disk(config_dir) {
                 tracing::warn!(error = %e, "failed to persist session updates to disk");
             }
@@ -331,11 +421,11 @@ async fn run_tick(
         }
     }
 
-    for mac in &to_revoke {
+    // A session can have been bought at the address since the one before it
+    // was revoked: that one's gate is its own.
+    for mac in &revoked {
         tracing::warn!(mac = %mac, "allotment reached, closing gate");
-        if let Err(e) = portal.revoke_access(mac).await {
-            tracing::warn!(mac = %mac, error = %e, "failed to close gate");
-        }
+        close_vacated_gate(sessions, portal.as_ref(), mac, EXHAUSTED).await;
     }
 }
 
@@ -353,6 +443,9 @@ mod tests {
         run_tick(sessions, portal, &tickets, dir.path()).await;
     }
 
+    /// What a test wants to happen while the gate is inside one command.
+    type Event = Box<dyn Fn() + Send + Sync>;
+
     struct MockPortal {
         usage_map: StdMutex<HashMap<String, u64>>,
         revoked: StdMutex<Vec<String>>,
@@ -361,8 +454,9 @@ mod tests {
         fail_grant: StdMutex<bool>,
         /// What the gate was asked, in order.
         calls: StdMutex<Vec<String>>,
-        /// What a test wants to happen while the gate is being opened.
-        when_granting: StdMutex<Option<Box<dyn Fn() + Send + Sync>>>,
+        /// What a test wants to happen while the gate is inside a command,
+        /// each matched once against "<command> <address>".
+        inside: StdMutex<Vec<(String, Event)>>,
     }
 
     impl MockPortal {
@@ -374,12 +468,32 @@ mod tests {
                 fail_poll: StdMutex::new(false),
                 fail_grant: StdMutex::new(false),
                 calls: StdMutex::new(Vec::new()),
-                when_granting: StdMutex::new(None),
+                inside: StdMutex::new(Vec::new()),
             }
         }
 
-        fn while_opening(&self, event: impl Fn() + Send + Sync + 'static) {
-            *self.when_granting.lock().unwrap() = Some(Box::new(event));
+        /// Run `event` the next time the gate is inside `command`
+        /// ("<command> <address>"), before it answers.
+        fn while_inside(
+            &self,
+            command: impl Into<String>,
+            event: impl Fn() + Send + Sync + 'static,
+        ) {
+            self.inside
+                .lock()
+                .unwrap()
+                .push((command.into(), Box::new(event)));
+        }
+
+        fn event_inside(&self, command: &str) {
+            let event = {
+                let mut inside = self.inside.lock().unwrap();
+                let at = inside.iter().position(|(asked, _)| asked == command);
+                at.map(|at| inside.remove(at).1)
+            };
+            if let Some(event) = event {
+                event();
+            }
         }
 
         fn set_usage(&self, mac: &str, bytes: u64) {
@@ -418,16 +532,14 @@ mod tests {
                     "mock grant failure".to_string(),
                 ));
             }
-            let event = self.when_granting.lock().unwrap().take();
-            if let Some(event) = event {
-                event();
-            }
+            self.event_inside(&format!("grant {mac}"));
             self.granted.lock().unwrap().push(mac.to_string());
             self.calls.lock().unwrap().push(format!("grant {mac}"));
             Ok(())
         }
 
         async fn revoke_access(&self, mac: &str) -> Result<(), crate::error::AppError> {
+            self.event_inside(&format!("revoke {mac}"));
             self.revoked.lock().unwrap().push(mac.to_string());
             self.calls.lock().unwrap().push(format!("revoke {mac}"));
             Ok(())
@@ -439,6 +551,7 @@ mod tests {
                     "mock poll failure".to_string(),
                 ));
             }
+            self.event_inside(&format!("poll {mac}"));
             let usage = self
                 .usage_map
                 .lock()
@@ -977,7 +1090,7 @@ mod tests {
         let mock = Arc::new(MockPortal::new());
         {
             let sessions = sessions.clone();
-            mock.while_opening(move || {
+            mock.while_inside(format!("grant {MOVED_TO}"), move || {
                 sessions
                     .try_lock()
                     .unwrap()
@@ -1003,6 +1116,187 @@ mod tests {
         assert!(
             sessions.lock().await.get_session(MOVED_TO).is_none(),
             "and the record goes"
+        );
+    }
+
+    /// The gate is asked for a reading with the locks released. A rebind can
+    /// have put another session at the address before the reading comes
+    /// back, and what the reading says about the one that left is not done
+    /// to the one that came.
+    #[tokio::test]
+    async fn a_reading_of_the_session_a_rebind_displaced_is_not_applied_to_the_one_moved_there() {
+        let mut records = SessionManager::new();
+        records.create_session(MOVED_TO, 1_000, "bytes", 3600);
+        records.update_usage(MOVED_TO, 900);
+        records.create_session(MOVED_FROM, 1_000_000, "bytes", 3600);
+        records.sessions.get_mut(MOVED_FROM).unwrap().ticket_handle = Some("hndl".to_string());
+        let sessions = Arc::new(Mutex::new(records));
+        let mock = Arc::new(MockPortal::new());
+        // Enough to use up the session at the address as it stood when the
+        // reading was asked for.
+        mock.set_usage(MOVED_TO, 9_500);
+        {
+            let sessions = sessions.clone();
+            mock.while_inside(format!("poll {MOVED_TO}"), move || {
+                sessions
+                    .try_lock()
+                    .unwrap()
+                    .rebind_move(MOVED_FROM, MOVED_TO, "hndl", None)
+                    .expect("the record moves");
+            });
+        }
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        tick(&sessions, &portal).await;
+
+        let moved = sessions
+            .lock()
+            .await
+            .get_session(MOVED_TO)
+            .expect("the moved session stands")
+            .clone();
+        assert_eq!(
+            moved.allotment, 1_000_000,
+            "it is not revoked over a reading of the session it displaced"
+        );
+        assert!(
+            !mock.was_revoked(MOVED_TO),
+            "and its gate is not closed: {:?}",
+            mock.calls()
+        );
+        assert!(mock.calls().is_empty());
+
+        // The next tick finishes the move as any other.
+        tick(&sessions, &portal).await;
+        assert_eq!(
+            mock.calls(),
+            [format!("grant {MOVED_TO}"), format!("revoke {MOVED_FROM}"),]
+        );
+        assert!(sessions.lock().await.get_session(MOVED_TO).is_some());
+    }
+
+    /// Purchases take no ticket lock, so a session can be bought at either
+    /// end of a move while its gates are being worked on. A session standing
+    /// at an address owns its gate, and it is not closed on that address.
+    #[tokio::test]
+    async fn a_session_bought_at_the_address_a_move_came_from_keeps_its_gate() {
+        let (_dir, sessions) = unfinished_move();
+        sessions
+            .lock()
+            .await
+            .create_session(MOVED_FROM, 7_000, "bytes", 3600);
+        let mock = Arc::new(MockPortal::new());
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        tick(&sessions, &portal).await;
+
+        assert_eq!(note_of(&sessions).await, None, "the move is finished");
+        assert_eq!(
+            mock.calls(),
+            [format!("grant {MOVED_TO}")],
+            "and the address it came from is left alone"
+        );
+        assert_eq!(
+            sessions
+                .lock()
+                .await
+                .get_session(MOVED_FROM)
+                .unwrap()
+                .allotment,
+            7_000
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_bought_at_the_old_address_as_its_gate_was_being_closed_has_it_opened_again()
+    {
+        let (_dir, sessions) = unfinished_move();
+        let mock = Arc::new(MockPortal::new());
+        {
+            let sessions = sessions.clone();
+            mock.while_inside(format!("revoke {MOVED_FROM}"), move || {
+                sessions
+                    .try_lock()
+                    .unwrap()
+                    .create_session(MOVED_FROM, 7_000, "bytes", 3600);
+            });
+        }
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        tick(&sessions, &portal).await;
+
+        assert_eq!(
+            mock.calls(),
+            [
+                format!("grant {MOVED_TO}"),
+                format!("revoke {MOVED_FROM}"),
+                format!("grant {MOVED_FROM}"),
+            ],
+            "the close took the gate the purchase had just been given, so it is opened again"
+        );
+        assert_eq!(note_of(&sessions).await, None);
+        assert_eq!(
+            sessions
+                .lock()
+                .await
+                .get_session(MOVED_FROM)
+                .unwrap()
+                .allotment,
+            7_000
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ended_move_leaves_the_gate_of_a_session_bought_at_either_end_alone() {
+        let (_dir, sessions) = unfinished_move();
+        {
+            let mut mgr = sessions.lock().await;
+            mgr.sessions.get_mut(MOVED_TO).unwrap().expiry = 1;
+            mgr.create_session(MOVED_FROM, 7_000, "bytes", 3600);
+        }
+        let mock = Arc::new(MockPortal::new());
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        tick(&sessions, &portal).await;
+
+        assert_eq!(
+            mock.calls(),
+            [format!("revoke {MOVED_TO}")],
+            "only the address nobody stands at is closed"
+        );
+        assert!(sessions.lock().await.get_session(MOVED_TO).is_none());
+        assert!(sessions.lock().await.get_session(MOVED_FROM).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_session_bought_where_one_ran_out_as_its_gate_was_being_closed_keeps_its_gate() {
+        const MAC: &str = "02:11:22:33:44:77";
+        let mut records = SessionManager::new();
+        records.create_session(MAC, 1_000, "bytes", 3600);
+        let sessions = Arc::new(Mutex::new(records));
+        let mock = Arc::new(MockPortal::new());
+        mock.set_usage(MAC, 9_500);
+        {
+            let sessions = sessions.clone();
+            mock.while_inside(format!("revoke {MAC}"), move || {
+                sessions
+                    .try_lock()
+                    .unwrap()
+                    .create_session(MAC, 7_000, "bytes", 3600);
+            });
+        }
+        let portal: Arc<dyn CaptivePortal> = mock.clone();
+
+        tick(&sessions, &portal).await;
+
+        assert_eq!(
+            mock.calls(),
+            [format!("revoke {MAC}"), format!("grant {MAC}")],
+            "the session that ran out is closed, and the one bought as it was being closed is opened again"
+        );
+        assert_eq!(
+            sessions.lock().await.get_session(MAC).unwrap().allotment,
+            7_000
         );
     }
 }

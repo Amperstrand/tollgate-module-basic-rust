@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 // Wired here in the S13 NEW-lane audit: the file existed since #54 but
@@ -18,6 +18,12 @@ mod tests;
 pub mod ticket;
 
 const SAVE_DEBOUNCE_MS: u64 = 5000;
+
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+fn next_instance() -> u64 {
+    NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed)
+}
 
 fn epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -104,6 +110,15 @@ pub struct CustomerSession {
     /// says "finished" about a move whose baseline was never read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rebind_from: Option<String>,
+    /// Which record this is, for as long as the process runs. A reading is
+    /// taken, or a gate asked, with the session lock released, and the
+    /// result is applied to a record only while this still matches: a rebind
+    /// or a purchase can put another session at the address meanwhile, and
+    /// what was found out about the one that left must not be done to the
+    /// one that came. Memory-only like a ticket handle: nothing that carries
+    /// it outlives a restart.
+    #[serde(skip, default = "next_instance")]
+    pub instance: u64,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -291,6 +306,7 @@ impl SessionManager {
             ticket_handle: None,
             ticket_expires_at: 0,
             rebind_from: None,
+            instance: next_instance(),
         };
         self.sessions.insert(mac.to_string(), session.clone());
         session
@@ -476,6 +492,7 @@ impl SessionManager {
             ticket_handle: None,
             ticket_expires_at: 0,
             rebind_from: None,
+            instance: next_instance(),
         };
         self.retire_grants(&session);
     }
@@ -645,6 +662,19 @@ impl SessionManager {
         }
     }
 
+    /// [`Self::revoke_session`] for the record whose
+    /// [`CustomerSession::instance`] is `instance`, and for no other. A
+    /// reading that used up the allotment of a session a rebind has since
+    /// moved away must not revoke the session moved there in its place.
+    /// Says whether there was a record to revoke.
+    pub fn revoke_session_if(&mut self, mac: &str, instance: u64) -> bool {
+        if self.instance_of(mac) != Some(instance) {
+            return false;
+        }
+        self.revoke_session(mac);
+        true
+    }
+
     /// Remove all expired sessions. Returns the number removed.
     ///
     /// A session whose move is not finished is left: its record carries the
@@ -681,6 +711,33 @@ impl SessionManager {
         if let Some(s) = self.sessions.get_mut(mac) {
             s.used = s.carried + reading.saturating_sub(s.attachment_baseline.unwrap_or(0));
         }
+    }
+
+    /// Which record stands at `mac`: [`CustomerSession::instance`], so that
+    /// a reading or a removal is applied to that record and to no other.
+    pub fn instance_of(&self, mac: &str) -> Option<u64> {
+        self.sessions.get(mac).map(|session| session.instance)
+    }
+
+    /// Whether a session that has not run out stands at `mac`. The address
+    /// is somebody's then, and its gate is that session's: a gate is not
+    /// closed on an address that a purchase has taken.
+    pub fn occupied(&self, mac: &str) -> bool {
+        self.sessions
+            .get(mac)
+            .is_some_and(|session| session.expiry > now_secs())
+    }
+
+    /// [`Self::update_usage`] for the record whose
+    /// [`CustomerSession::instance`] is `instance`, and for no other: the
+    /// reading was taken while the lock was released, and another session
+    /// may stand at `mac` by now. Says whether there was a record to update.
+    pub fn update_usage_if(&mut self, mac: &str, instance: u64, reading: u64) -> bool {
+        if self.instance_of(mac) != Some(instance) {
+            return false;
+        }
+        self.update_usage(mac, reading);
+        true
     }
 
     /// Move the session a ticket names to `new_mac` (Go `RebindSession`, the
@@ -757,7 +814,7 @@ impl SessionManager {
     /// The gate is opened with the session lock released, so payments can
     /// land while it is being opened, and none of them may be undone here:
     ///
-    /// - A top-up at the new address extended the moved record: same handle,
+    /// - A top-up at the new address extended the moved record: same record,
     ///   more allotment. What it added goes back with the session.
     /// - A session of its own replaced the moved record there. It is left
     ///   alone, and the record the move displaced is not put back over it.
@@ -774,7 +831,7 @@ impl SessionManager {
         let mut back = before;
 
         if let Some(standing) = self.sessions.get(&new_mac) {
-            if standing.ticket_handle == moved.ticket_handle {
+            if standing.instance == moved.instance {
                 back.allotment += standing.allotment.saturating_sub(moved.allotment);
                 for id in standing.applied_grants.difference(&moved.applied_grants) {
                     back.applied_grants.insert(id.clone());
@@ -821,18 +878,26 @@ impl SessionManager {
         }
     }
 
-    /// Establish an attachment's baseline and save it, before anything is
-    /// opened for the attachment. Nothing is opened until the baseline is on
-    /// disk, so that a recovery can tell a baseline it established from one
-    /// it has yet to read. When the record cannot be saved the baseline is
+    /// Establish the baseline of the record whose [`CustomerSession::instance`]
+    /// is `instance` and save it, before anything is opened for the
+    /// attachment. Nothing is done, and nothing saved, if another record
+    /// stands at `mac` by then: the gate was asked with the session lock
+    /// released, and another session's metering is not touched. Nothing is
+    /// opened until the baseline is on disk, so that a recovery can tell a
+    /// baseline it established from one it has yet to read. When the record
+    /// cannot be saved the baseline is
     /// not established: the record is left exactly as it was, so that the
     /// next attempt does not take a baseline in memory for one on disk.
     pub fn establish_attachment_baseline(
         &mut self,
         mac: &str,
+        instance: u64,
         reading: u64,
         dir: &Path,
     ) -> io::Result<()> {
+        if self.instance_of(mac) != Some(instance) {
+            return Ok(());
+        }
         let before = self
             .sessions
             .get(mac)
@@ -877,7 +942,13 @@ impl SessionManager {
             .get(mac)
             .is_some_and(|s| s.rebind_from.is_some() && s.expiry <= now_secs());
         if ended {
-            self.sessions.remove(mac);
+            // Retired as any other removal retires it. An undecided payment's
+            // grant id must outlive the record: dropped here, a retry of the
+            // payment would find no trace of it and grant it a second time.
+            if let Some(session) = self.sessions.remove(mac) {
+                self.retire_grants(&session);
+                self.remember_expired(mac);
+            }
         }
     }
 

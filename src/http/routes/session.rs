@@ -18,6 +18,7 @@
 //! ticket, so this surface can never carry access across one.
 
 use crate::http::AppState;
+use crate::monitor::close_vacated_gate;
 use crate::portal::CaptivePortal;
 use crate::session::ticket::{new_handle, Attachment, TicketState};
 use crate::session::{
@@ -308,7 +309,7 @@ async fn rebind_session(
         };
         let established = {
             let mut sessions = sessions.lock().await;
-            sessions.establish_attachment_baseline(mac, reading, config_dir)
+            sessions.establish_attachment_baseline(mac, moved.moved.instance, reading, config_dir)
         };
         if let Err(error) = established {
             tracing::error!(
@@ -374,16 +375,11 @@ async fn rebind_session(
     // down. Left open, it would be an open, unmetered gate on an address the
     // session no longer tracks. A failed close is not a close, and is
     // reported as exactly that: the rebind succeeded, and the customer has
-    // access at the new address.
+    // access at the new address. The address may have been bought again
+    // while the new one was being opened: a session standing there owns its
+    // gate now, and it is left alone.
     if previous != mac {
-        if let Err(error) = portal.revoke_access(previous).await {
-            tracing::error!(
-                mac,
-                previous,
-                error = %error,
-                "session rebind moved the session but could NOT confirm the previous attachment is closed: that address must be deauthorized by hand"
-            );
-        }
+        close_vacated_gate(sessions, portal, previous, "session rebind").await;
     }
 
     // The session may have run out while its new address was being opened.
@@ -460,9 +456,9 @@ async fn fail_move(
 
 /// The answer to a rebind whose session ended while the rebind was being
 /// made. Nothing is delivered for a session that is over: the gate it still
-/// has, at `open_at`, is closed, and the ticket died with the session. The
-/// record is left as any session that has run out is, for the monitor to
-/// drop.
+/// has, at `open_at`, is closed unless a session bought there since owns it,
+/// and the ticket died with the session. The record is left as any session
+/// that has run out is, for the monitor to drop.
 async fn refuse_ended(
     sessions: &Mutex<SessionManager>,
     portal: &dyn CaptivePortal,
@@ -470,14 +466,7 @@ async fn refuse_ended(
     open_at: Option<&str>,
 ) -> Response {
     if let Some(open_at) = open_at {
-        if let Err(error) = portal.revoke_access(open_at).await {
-            tracing::error!(
-                mac,
-                address = open_at,
-                error = %error,
-                "session rebind: the session has ended, and the address it was open at could NOT be confirmed closed"
-            );
-        }
+        close_vacated_gate(sessions, portal, open_at, "a rebind whose session ended").await;
     }
     sessions.lock().await.rebind_gates_attempted(mac);
     refuse(
@@ -602,6 +591,9 @@ mod tests {
     /// A gate whose answers each test sets. An address that is not listed is
     /// not registered, and one that is listed is not authenticated unless the
     /// test says so.
+    /// What a test wants to happen while the gate is inside one command.
+    type Event = Box<dyn Fn() + Send + Sync>;
+
     struct FakePortal {
         authenticated: std::sync::Mutex<Vec<String>>,
         readings: std::sync::Mutex<Vec<(String, u64)>>,
@@ -613,10 +605,9 @@ mod tests {
         /// Set by a test that needs the gate to take its time.
         gates_park: AtomicBool,
         resumed: tokio::sync::Notify,
-        /// What a test wants to happen while the gate is asked for the new
-        /// address's counters: after the move, before anything is opened for
-        /// it.
-        when_new_address_is_polled: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+        /// What a test wants to happen while the gate is inside a command,
+        /// each matched once against "<command> <address>".
+        inside: std::sync::Mutex<Vec<(String, Event)>>,
     }
 
     impl FakePortal {
@@ -631,12 +622,21 @@ mod tests {
                 calls: std::sync::Mutex::new(Vec::new()),
                 gates_park: AtomicBool::new(false),
                 resumed: tokio::sync::Notify::new(),
-                when_new_address_is_polled: std::sync::Mutex::new(None),
+                inside: std::sync::Mutex::new(Vec::new()),
             }
         }
 
-        fn while_asking_for_the_new_address(&self, event: impl Fn() + Send + Sync + 'static) {
-            *self.when_new_address_is_polled.lock().unwrap() = Some(Box::new(event));
+        /// Run `event` the next time the gate is inside `command`
+        /// ("<command> <address>"), before it answers.
+        fn while_inside(
+            &self,
+            command: impl Into<String>,
+            event: impl Fn() + Send + Sync + 'static,
+        ) {
+            self.inside
+                .lock()
+                .unwrap()
+                .push((command.into(), Box::new(event)));
         }
 
         fn note(&self, call: &str) {
@@ -692,6 +692,26 @@ mod tests {
 
         /// Stands still inside a gate command until the test lets it go, and
         /// says so first.
+        /// What a test asked to happen inside `command`, then the pause a
+        /// test asked for.
+        async fn between(&self, command: String) {
+            self.event_inside(&command);
+            self.wait_if_parked().await;
+        }
+
+        /// What a test asked to happen inside `command`. A reading is not a
+        /// gate command, so it runs an event and never pauses.
+        fn event_inside(&self, command: &str) {
+            let event = {
+                let mut inside = self.inside.lock().unwrap();
+                let at = inside.iter().position(|(asked, _)| asked == command);
+                at.map(|at| inside.remove(at).1)
+            };
+            if let Some(event) = event {
+                event();
+            }
+        }
+
         async fn wait_if_parked(&self) {
             if self.gates_park.load(Ordering::SeqCst) {
                 self.note("parked");
@@ -704,7 +724,7 @@ mod tests {
     impl CaptivePortal for FakePortal {
         async fn grant_access(&self, mac: &str) -> Result<(), crate::error::AppError> {
             self.note(&format!("grant {mac}"));
-            self.wait_if_parked().await;
+            self.between(format!("grant {mac}")).await;
             if self.grant_fails.load(Ordering::SeqCst) {
                 return Err(Self::refused("ndsctl auth failed"));
             }
@@ -713,7 +733,7 @@ mod tests {
 
         async fn revoke_access(&self, mac: &str) -> Result<(), crate::error::AppError> {
             self.note(&format!("revoke {mac}"));
-            self.wait_if_parked().await;
+            self.between(format!("revoke {mac}")).await;
             if self.revoke_fails.load(Ordering::SeqCst) {
                 return Err(Self::refused("ndsctl deauth failed"));
             }
@@ -725,12 +745,7 @@ mod tests {
             if self.poll_fails.load(Ordering::SeqCst) {
                 return Err(Self::refused("ndsctl state failed"));
             }
-            if mac == NEW_MAC {
-                let event = self.when_new_address_is_polled.lock().unwrap().take();
-                if let Some(event) = event {
-                    event();
-                }
-            }
+            self.event_inside(&format!("poll {mac}"));
             let used = self
                 .readings
                 .lock()
@@ -1598,7 +1613,7 @@ mod tests {
         let ticket = rig.ticket_for(CLIENT_MAC).await;
         {
             let sessions = rig.sessions.clone();
-            rig.portal.while_asking_for_the_new_address(move || {
+            rig.portal.while_inside(format!("poll {NEW_MAC}"), move || {
                 sessions
                     .try_lock()
                     .unwrap()
@@ -1642,7 +1657,7 @@ mod tests {
         let ticket = rig.ticket_for(CLIENT_MAC).await;
         {
             let sessions = rig.sessions.clone();
-            rig.portal.while_asking_for_the_new_address(move || {
+            rig.portal.while_inside(format!("poll {NEW_MAC}"), move || {
                 sessions
                     .try_lock()
                     .unwrap()
@@ -1764,5 +1779,87 @@ mod tests {
         rig.portal.wait_until_parked(2).await;
         rig.portal.let_one_gate_command_go();
         assert_eq!(rebind.await.unwrap().status(), StatusCode::OK);
+    }
+
+    /// Purchases take no ticket lock: a session can be bought at the address
+    /// a rebind moves a session away from while the new address is being
+    /// opened. Its gate is its own, and the rebind does not close it.
+    #[tokio::test]
+    async fn a_session_bought_at_the_old_address_meanwhile_keeps_its_gate() {
+        let rig = Arc::new(Rig::with_session(1_000, 400).await);
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+        rig.portal.park_gates();
+
+        let rebind = {
+            let rig = rig.clone();
+            tokio::spawn(async move { rig.rebind(NEW_MAC, &ticket).await })
+        };
+        rig.portal.wait_until_parked(1).await;
+        rig.sessions
+            .try_lock()
+            .unwrap()
+            .create_session(CLIENT_MAC, 7_000, "bytes", 3600);
+        rig.portal.let_one_gate_command_go();
+
+        // Nothing more is asked of the gate. Were the old address asked
+        // about, the rebind would stand paused at it.
+        let response = tokio::time::timeout(std::time::Duration::from_secs(2), rebind)
+            .await
+            .expect("the rebind never answered: it went on to the gate about the old address")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            rig.calls(),
+            [
+                format!("probe {CLIENT_MAC}"),
+                format!("poll {CLIENT_MAC}"),
+                format!("poll {NEW_MAC}"),
+                format!("grant {NEW_MAC}"),
+            ],
+            "the old address is not closed: a session stands there"
+        );
+        assert_eq!(rig.session_at(CLIENT_MAC).await.unwrap().allotment, 7_000);
+    }
+
+    /// The same purchase, landing while the old address's gate is being
+    /// closed. The close took a gate that had just been given, so it is
+    /// opened again.
+    #[tokio::test]
+    async fn a_session_bought_at_the_old_address_as_its_gate_was_being_closed_has_it_opened_again()
+    {
+        let rig = Rig::with_session(1_000, 400).await;
+        let ticket = rig.ticket_for(CLIENT_MAC).await;
+        {
+            let sessions = rig.sessions.clone();
+            rig.portal
+                .while_inside(format!("revoke {CLIENT_MAC}"), move || {
+                    sessions
+                        .try_lock()
+                        .unwrap()
+                        .create_session(CLIENT_MAC, 7_000, "bytes", 3600);
+                });
+        }
+
+        let response = rig.rebind(NEW_MAC, &ticket).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            rig.calls(),
+            [
+                format!("probe {CLIENT_MAC}"),
+                format!("poll {CLIENT_MAC}"),
+                format!("poll {NEW_MAC}"),
+                format!("grant {NEW_MAC}"),
+                format!("revoke {CLIENT_MAC}"),
+                format!("grant {CLIENT_MAC}"),
+            ],
+            "the close took the gate the purchase had just been given, so it is opened again"
+        );
+        assert_eq!(rig.session_at(CLIENT_MAC).await.unwrap().allotment, 7_000);
+        assert_eq!(
+            rig.session_at(NEW_MAC).await.unwrap().allotment,
+            1_000,
+            "and the rebind's session stands where it was moved to"
+        );
     }
 }
