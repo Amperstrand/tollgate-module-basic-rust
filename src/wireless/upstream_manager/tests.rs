@@ -349,3 +349,25 @@ fn make_executable(path: std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
 }
+
+#[test]
+fn the_probe_configuration_is_kept_for_the_pricing_probe() {
+    use crate::config::schema::UpstreamDetectorConfig;
+
+    // Without one, the probe runs with Go's defaults.
+    assert!(UpstreamManager::new(test_config()).probe_config.is_none());
+
+    let config = UpstreamDetectorConfig {
+        probe_timeout: "3s".into(),
+        ..Default::default()
+    };
+    let manager = UpstreamManager::new(test_config()).with_probe_config(config);
+
+    assert_eq!(
+        manager
+            .probe_config
+            .as_ref()
+            .map(|kept| kept.probe_timeout.as_str()),
+        Some("3s")
+    );
+}

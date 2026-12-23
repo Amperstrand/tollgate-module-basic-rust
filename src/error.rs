@@ -190,6 +190,8 @@ pub enum PayoutError {
 pub enum DetectorError {
     #[error("read /proc/net/route: {0}")]
     RouteRead(String),
+    #[error("gateway {gateway}: {reason}")]
+    InvalidGateway { gateway: String, reason: String },
     #[error("probe {url}: {reason}")]
     ProbeRequest { url: String, reason: String },
     #[error("probe {url}: HTTP {status}")]
