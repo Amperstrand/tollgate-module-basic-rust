@@ -486,6 +486,11 @@ fn a_gateway_address_that_leads_nowhere_is_refused() {
         "::ffff:169.254.1.1",
         "fe80::1",
         "fe80:ffff::1",
+        // Go's link-local IPv6 is `fe80::/10`, not the `/16` its name
+        // suggests: these are link-local to Go, and refused.
+        "fe90::1",
+        "febf::1",
+        "febf:ffff::1",
     ] {
         assert!(
             matches!(
@@ -507,10 +512,10 @@ fn a_gateway_address_that_leads_somewhere_is_kept() {
         "100.64.0.1",
         "::ffff:192.168.1.1",
         "2001:db8::1",
+        // Site-local (deprecated): not link-local, so kept, as Go keeps it.
         "fec0::1",
-        // Inside RFC 4291's /10 and outside Go's two bytes: kept, as Go
-        // keeps it.
-        "febf::1",
+        // The first address past `fe80::/10`.
+        "fec0::",
     ] {
         assert!(gateway_address(gateway_ip).is_ok(), "{gateway_ip:?}");
     }

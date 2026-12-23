@@ -288,11 +288,13 @@ fn leads_nowhere(address: IpAddr) -> bool {
         IpAddr::V6(address) => match address.to_ipv4_mapped() {
             Some(mapped) => leads_nowhere(IpAddr::V4(mapped)),
             None => {
-                // Go's link-local IPv6 is what starts with the two bytes
-                // `fe80`: a /16, where RFC 4291's link-local unicast is
-                // the /10 around it. An address between the two is kept,
-                // as Go keeps it.
-                let link_local = address.segments()[0] == 0xfe80;
+                // Go's `IsLinkLocalUnicast` of an IPv6 address is
+                // `ip[0] == 0xfe && ip[1]&0xc0 == 0x80`: `fe80::/10`, RFC
+                // 4291's link-local unicast. The first cut here compared
+                // both bytes and let `fe90::` through `febf::` by, where Go
+                // refuses them (run against Go 1.25.8 on 2026-12-23:
+                // `fe90::1` and `febf::1` are link-local there).
+                let link_local = address.segments()[0] & 0xffc0 == 0xfe80;
                 address.is_loopback() || address.is_unspecified() || link_local
             }
         },
